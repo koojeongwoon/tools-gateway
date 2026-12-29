@@ -1,3 +1,4 @@
+import type { GatewayConfig } from "../config/upstreamConfig.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { ApiKeyScopeError, type ApiKeyService } from "./apiKeyService.js";
 import type { CustomUpstreamService } from "./customUpstreamService.js";
@@ -11,6 +12,7 @@ export function registerManagementRoutes(
   apiKeys: ApiKeyService,
   upstreams: CustomUpstreamService,
   toolCatalog: () => readonly string[],
+  config?: GatewayConfig,
 ): void {
   // 메인 접속 시 비로그인 상태면 테넌트 SSO 로그인 화면으로 즉시 리다이렉트
   app.get("/", async (request, reply) => {
@@ -76,6 +78,7 @@ export function registerManagementRoutes(
     apiKeys,
     upstreams,
     toolCatalog,
+    config,
     authenticatedUserId: (request) => authenticatedUserId(request, sessions, apiKeys),
   });
 }

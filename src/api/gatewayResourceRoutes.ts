@@ -1,3 +1,5 @@
+import type { GatewayConfig } from "../config/upstreamConfig.js";
+import { enterpriseAccess } from "../domain/enterpriseAccess.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { matchesToolPattern } from "../auth/scopeGuard.js";
 import { ApiKeyScopeError, type ApiKeyService } from "./apiKeyService.js";
@@ -5,6 +7,7 @@ import type { CustomUpstreamService } from "./customUpstreamService.js";
 import { CreateKeyRequestDto, CreateUpstreamRequestDto } from "./dtos/managementDtos.js";
 
 export interface GatewayResourceRoutesOptions {
+  config?: GatewayConfig | undefined;
   apiKeys: ApiKeyService;
   upstreams: CustomUpstreamService;
   toolCatalog: () => readonly string[];
@@ -14,11 +17,12 @@ export interface GatewayResourceRoutesOptions {
 /** Gateway-owned resources: API keys, explicit tool scopes, and custom MCP upstreams. */
 export function registerGatewayResourceRoutes(
   app: FastifyInstance,
-  { apiKeys, upstreams, toolCatalog, authenticatedUserId }: GatewayResourceRoutesOptions,
+  { apiKeys, upstreams, toolCatalog, authenticatedUserId, config }: GatewayResourceRoutesOptions,
 ): void {
   app.post("/api/v1/keys", async (request, reply) => {
     const userId = await authenticatedUserId(request);
     if (!userId) return reply.code(401).send({ error: "Unauthorized" });
+    if (config && enterpriseAccess(config, userId)?.organization) return reply.code(403).send({ error: "managed_account" });
     const parsed = CreateKeyRequestDto.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: "Invalid API key request" });
     try {
@@ -58,12 +62,15 @@ export function registerGatewayResourceRoutes(
       tools: string[];
       customToolPatterns?: string[];
     };
+    const access = config && enterpriseAccess(config, userId);
+    if (access?.organization) return { services: [], tools: [], toolPatterns: [], customToolPatterns: [], managed: true };
     const toolPatterns = [...permissions.tools, ...(permissions.customToolPatterns ?? [])];
     return {
       ...permissions,
+      ...(access ? { enterprise: true } : {}),
       toolPatterns,
       tools: toolCatalog().filter((toolName) =>
-        permissions.tools.some((pattern) => matchesToolPattern(pattern, toolName)),
+        (!access || access.allows(toolName)) && permissions.tools.some((pattern) => matchesToolPattern(pattern, toolName)),
       ),
     };
   });
@@ -71,6 +78,7 @@ export function registerGatewayResourceRoutes(
   app.post("/api/v1/upstreams", async (request, reply) => {
     const userId = await authenticatedUserId(request);
     if (!userId) return reply.code(401).send({ error: "Unauthorized" });
+    if (config && enterpriseAccess(config, userId)?.organization) return reply.code(403).send({ error: "managed_account" });
     const parsed = CreateUpstreamRequestDto.safeParse(request.body);
     if (!parsed.success) {
       return reply.code(400).send({ error: "Invalid MCP upstream request", details: parsed.error.issues });

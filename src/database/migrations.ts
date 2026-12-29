@@ -355,4 +355,15 @@ CREATE TABLE daemon_management_job_results (
 CREATE INDEX daemon_management_job_results_device ON daemon_management_job_results(device_key);
 `,
   },
+  {
+    version: 16,
+    name: "enterprise_tool_decisions",
+    sql: `
+-- Trusted policy context is never inferred from client-supplied tool arguments.
+ALTER TABLE tool_usage_logs ADD COLUMN enterprise_context JSONB;
+CREATE INDEX idx_usage_enterprise_events
+  ON tool_usage_logs ((enterprise_context->>'organization'), created_at DESC, id DESC)
+  WHERE enterprise_context IS NOT NULL;
+`,
+  },
 ];

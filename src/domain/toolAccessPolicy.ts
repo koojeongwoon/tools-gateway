@@ -4,6 +4,7 @@ import { compileToolPattern, matchesToolPattern } from "./toolPattern.js";
 
 export interface ToolAccessPolicyOptions {
   globalConfig: ToolPolicyConfig;
+  restriction?: ((name: string) => boolean) | undefined;
   principal?: AuthenticatedPrincipal | undefined;
 }
 
@@ -14,7 +15,10 @@ export class ToolAccessPolicy {
   private readonly deniedGlobs: readonly string[];
   private readonly principal: AuthenticatedPrincipal | undefined;
 
+  private readonly restriction: ToolAccessPolicyOptions["restriction"];
+
   constructor(options: ToolAccessPolicyOptions) {
+    this.restriction = options.restriction;
     this.allowedGlobs = Object.freeze([...options.globalConfig.allow]);
     this.deniedGlobs = Object.freeze([...options.globalConfig.deny]);
     this.allowedPatterns = Object.freeze(this.allowedGlobs.map(compileToolPattern));
@@ -23,6 +27,7 @@ export class ToolAccessPolicy {
   }
 
   allows(toolName: string): boolean {
+    if (this.restriction && !this.restriction(toolName)) return false;
     // 1. 글로벌 거부(Deny) 규칙 먼저 검사
     if (this.deniedPatterns.some((pattern) => pattern.test(toolName))) {
       return false;
@@ -64,6 +69,7 @@ export class ToolAccessPolicy {
         deny: [...this.deniedGlobs],
       },
       principal: this.principal,
+      restriction: this.restriction,
     });
   }
 }

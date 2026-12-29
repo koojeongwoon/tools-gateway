@@ -18,7 +18,7 @@ export async function boundedFetch(url: string, options: RequestInit = {}): Prom
 export class IamDeviceReader implements DeviceAuthorizer {
   private token: { value: string; until: number } | undefined;
   private readonly cache = new Map<string, number>();
-  constructor(private readonly config: ManagementConfig, private readonly request = boundedFetch,
+  constructor(private readonly config: Pick<ManagementConfig, "issuer" | "tenant" | "readerClient" | "readerSecret">, private readonly request = boundedFetch,
     private readonly clock = () => performance.now(), private readonly cacheMs = 15000) {}
   async authorize(identity: Identity): Promise<void> {
     const key = JSON.stringify(identity), start = this.clock();
