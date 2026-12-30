@@ -121,6 +121,14 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
       }
       return reply.code(503).send({ error: "upstream_unavailable", event_id: requestId });
     }
+    // Schema registration can throw before a transport exists. Bind the
+    // request-owned connections to the response as soon as we acquire them.
+    const closeRegistry = () => requestToolRegistry.close().catch(() => {
+      request.log.warn("Failed to close MCP request registry");
+    });
+    if (reply.raw.destroyed) return closeRegistry();
+    reply.raw.once("close", closeRegistry);
+
     const virtualTools = options.jevVirtualRouter ? ["gateway.smart_dispatch"] : [];
     const accessPolicy = new ToolAccessPolicy({
       globalConfig: {
@@ -157,13 +165,12 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
       { delimiter, ...(managed ? { managed } : {}) },
     );
     const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+    // McpServer.close() also closes its transport.
+    reply.raw.once("close", () => server.close().catch(() => {
+      request.log.warn("Failed to close MCP request server");
+    }));
     await server.connect(transport);
-
-    reply.raw.on("close", () => {
-      void transport.close();
-      void server.close();
-      void requestToolRegistry.close();
-    });
+    if (reply.raw.destroyed) return;
 
     await transport.handleRequest(request.raw, reply.raw, request.body);
   });
