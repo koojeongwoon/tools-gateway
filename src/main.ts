@@ -28,6 +28,7 @@ import { ApiKeyService } from "./api/apiKeyService.js";
 import { CustomUpstreamService } from "./api/customUpstreamService.js";
 import { EnvelopeCrypto } from "./crypto/envelopeCrypto.js";
 import { AuditLogger } from "./audit/auditLogger.js";
+import { EnterpriseReader, registerEnterpriseRoutes } from "./api/enterpriseRoutes.js";
 import { registerManagementRoutes } from "./api/managementRoutes.js";
 import { registerSecurityPlugins } from "./server/registerSecurityPlugins.js";
 import { loadR2AuditConfig } from "./config/r2.js";
@@ -149,6 +150,9 @@ if (r2AuditArchiver) {
 
 const oauthConfig = loadOAuthConfig();
 const managementConfig = loadManagementConfig();
+if (config.enterprisePolicy && (!oauthConfig || !oauthConfig.serviceAccessEnforcementEnabled)) {
+  throw new Error("Enterprise policy requires SSO and service access enforcement");
+}
 if (process.env.DAEMON_JOBS_SIGNING_KEY_FILE && !managementConfig) {
   throw new Error("Daemon jobs require daemon management");
 }
@@ -160,20 +164,34 @@ if (oauthConfig) {
     throw new Error("SSO management API requires database, Redis and customUpstreamService");
   }
   const sessionStore = new OAuthSessionStore(redis, oauthConfig);
+  const apiKeys = new ApiKeyService(databasePool, keyVerifier);
   registerManagementRoutes(
     app,
     sessionStore,
-    new ApiKeyService(databasePool, keyVerifier),
+    apiKeys,
     customUpstreamService,
     () => registry.list().map((tool) => tool.publicName),
+    config,
   );
+  // Organization reads can use the existing IAM reader without enabling the device report routes.
+  const readerConfig = managementConfig ?? (config.enterprisePolicy && process.env.DAEMON_DEVICE_READER_SECRET ? {
+    issuer: oauthConfig.issuer, tenant: oauthConfig.tenantId, readerClient: "tools-gateway-device-reader",
+    readerSecret: process.env.DAEMON_DEVICE_READER_SECRET,
+  } : undefined);
+  const onlineReader = readerConfig ? new IamDeviceReader(readerConfig, undefined, undefined, 0) : undefined;
+  registerEnterpriseRoutes(app, {
+    config, tenant: oauthConfig.tenantId, issuer: oauthConfig.issuer, origin: new URL(oauthConfig.redirectUri).origin,
+    resolveSession: id => sessionStore.resolve(id), userId: session => apiKeys.ensureLocalUser(session),
+    grants: async id => (await apiKeys.permissions(id) as { tools: string[] }).tools,
+    reader: new EnterpriseReader(databasePool),
+    authority: onlineReader ? { authority: (subject, org) => onlineReader.authority(subject, org, oauthConfig.clientId) } : undefined,
+  });
   if (managementConfig) {
     const store = new PostgresManagementStore(databasePool);
     registerDaemonManagementRoutes(app, managementConfig, new ManagementVerifier(managementConfig, store),
       new IamDeviceReader(managementConfig), store, id => sessionStore.resolve(id));
-    if (process.env.DAEMON_JOBS_SIGNING_KEY_FILE) {
+    if (process.env.DAEMON_JOBS_SIGNING_KEY_FILE && onlineReader) {
       const signer = await JobSigner.fromFile(process.env.DAEMON_JOBS_SIGNING_KEY_FILE);
-      const onlineReader = new IamDeviceReader(managementConfig, undefined, undefined, 0);
       const jobs = new JobService(managementConfig, new PostgresJobStore(databasePool), signer,
         { authority: (subject, org) => onlineReader.authority(subject, org, oauthConfig.clientId) }, onlineReader);
       registerJobRoutes(app, managementConfig, jobs, new ManagementVerifier(managementConfig, store),

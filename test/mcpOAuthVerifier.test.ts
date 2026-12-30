@@ -37,7 +37,7 @@ describe("MCP OAuth verifier", () => {
       toolPatterns: ["knowledge.*", "github.search"],
       scopes: ["tool:knowledge.*", "tool:github.search"],
     });
-    expect(query).toHaveBeenNthCalledWith(2, expect.stringContaining("WHERE u.id = $1"), ["tg-user-1"]);
+    expect(query).toHaveBeenNthCalledWith(2, expect.stringContaining("WHERE u.id = $1"), ["tg-user-1", true]);
   });
 
   it.each([
@@ -58,6 +58,16 @@ describe("MCP OAuth verifier", () => {
 
     await expect(new McpOAuthVerifier({ query } as never, config, async () => publicKey).verify(token))
       .resolves.toBeUndefined();
+    expect(query).not.toHaveBeenCalled();
+  });
+
+  it("does not turn a sender-constrained token into Bearer authorization", async () => {
+    const { publicKey, privateKey } = await generateKeyPair("RS256");
+    const token = await new SignJWT({ tenant_id: "tenant-a", scope: "mcp", email: "user@example.com", cnf: { jkt: "fixture" } })
+      .setProtectedHeader({ alg: "RS256" }).setIssuer(config.issuer).setAudience(config.resource)
+      .setSubject("iam-user-1").setIssuedAt().setExpirationTime("5m").sign(privateKey);
+    const query = vi.fn();
+    await expect(new McpOAuthVerifier({ query } as never, config, async () => publicKey).verify(token)).resolves.toBeUndefined();
     expect(query).not.toHaveBeenCalled();
   });
 

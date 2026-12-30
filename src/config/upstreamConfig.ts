@@ -76,12 +76,56 @@ const toolPolicySchema = z.object({
   deny: z.array(z.string().min(1)).default([]),
 });
 
+const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);
+const enterprisePolicySchema = z.object({
+  schemaVersion: z.literal(1),
+  revision: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  externalInspection: z.literal("disabled"),
+  organizations: z.array(z.object({
+    id: identifier,
+    userIds: z.array(identifier.max(64)).max(10000),
+    upstreams: z.array(z.object({
+      prefix: z.string().regex(/^[a-zA-Z0-9_-]+$/),
+      tools: z.array(z.object({
+        name: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/),
+        requires: z.enum(["user", "registered-device"]),
+      }).strict()).max(1000),
+    }).strict()).min(1),
+  }).strict()).min(1),
+}).strict();
+
 const gatewayConfigSchema = z
   .object({
     upstreams: z.array(upstreamSchema),
     toolPolicy: toolPolicySchema,
-  })
-  .superRefine(({ upstreams }, ctx) => {
+    enterprisePolicy: enterprisePolicySchema.optional(),
+  }).strict()
+  .superRefine(({ upstreams, enterprisePolicy }, ctx) => {
+    if (enterprisePolicy) {
+      const seen = new Set<string>();
+      const unique = (key: string) => {
+        if (seen.has(key)) ctx.addIssue({ code: "custom", message: "ambiguous enterprise policy binding" });
+        seen.add(key);
+      };
+      for (const org of enterprisePolicy.organizations) {
+        unique("org:" + org.id);
+        for (const user of org.userIds) unique("user:" + user);
+        for (const entry of org.upstreams) {
+          unique("prefix:" + entry.prefix);
+          const source = upstreams.find(u => u.toolPrefix === entry.prefix);
+          if (!source?.enabled || source.payloadContract || source.auth.mode !== "gateway-delegation"
+            || source.auth.targetOrganizationId !== org.id || source.networkScope !== "cluster"
+            || entry.prefix === "gateway") {
+            ctx.addIssue({ code: "custom", message: "enterprise upstream requires a dedicated organization delegation" });
+          }
+          for (const tool of entry.tools) {
+            const name = entry.prefix + "." + tool.name;
+            if (name.length > 100) ctx.addIssue({ code: "custom", message: "enterprise tool exceeds audit capacity" });
+            unique("tool:" + name.replace(".", "_"));
+          }
+        }
+      }
+    }
     for (const field of ["id", "toolPrefix"] as const) {
       const seen = new Set<string>();
       for (const upstream of upstreams) {

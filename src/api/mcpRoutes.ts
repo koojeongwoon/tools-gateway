@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+import { currentGrants, enterpriseAccess } from "../domain/enterpriseAccess.js";
 import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { AuditLogger } from "../audit/auditLogger.js";
@@ -39,17 +41,32 @@ export function resolveMcpNamingDelimiter(request: FastifyRequest): string {
 
 /** HTTP adapter for the Gateway-owned MCP protocol endpoint. */
 export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOptions): void {
+  const policy = options.config.enterprisePolicy;
+  const managedUsers = policy && new Set(policy.organizations.flatMap(org => org.userIds));
+  if (policy) {
+    if (!options.oauthConfig.serviceAccessEnforcementEnabled || !options.auditLogger) {
+      throw new Error("Enterprise access requires service access enforcement and audit logging");
+    }
+    for (const upstream of options.config.upstreams) {
+      if (policy.organizations.some(org => org.upstreams.some(entry => entry.prefix === upstream.toolPrefix))
+        && (upstream.auth.mode !== "gateway-delegation" || upstream.auth.targetTenantId !== options.oauthConfig.tenantId)) {
+        throw new Error("Enterprise delegation must target the configured tenant");
+      }
+    }
+  }
   app.get(new URL(options.oauthConfig.resourceMetadataUrl).pathname, async (_request, reply) =>
     reply.type("application/json").send({
       resource: options.oauthConfig.resource,
       authorization_servers: [options.oauthConfig.authorizationServer],
       scopes_supported: [options.oauthConfig.requiredScope],
       bearer_methods_supported: ["header"],
+      ...(policy ? { tools_gateway: { schema_version: 1, connection_id: "tools-gateway",
+        device_proof: "unsupported", authorization: "per_request" } } : {}),
     }));
 
   app.post("/mcp", { bodyLimit: 24 * 1024 * 1024 }, async (request, reply) => {
     const token = bearerToken(request.headers.authorization);
-    const principal = token ? await options.oauthVerifier.verify(token) : undefined;
+    const principal = token ? await options.oauthVerifier.verify(token, managedUsers) : undefined;
     if (!principal) {
       return reply
         .header(
@@ -60,7 +77,50 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
         .send({ error: "Unauthorized" });
     }
 
-    const requestToolRegistry = await options.requestToolRegistryBuilder.build(principal, request.log, token);
+    const access = enterpriseAccess(options.config, principal.userId);
+    const requestId = access?.organization ? randomUUID() : request.id;
+    const delimiter = resolveMcpNamingDelimiter(request);
+    const grants = access && currentGrants(options.config, principal);
+    const managed = access?.organization ? {
+      organization: access.organization, revision: access.revision,
+      async recheck(name: string) {
+        const latest = token && await options.oauthVerifier.verify(token, managedUsers);
+        if (!latest || latest.userId !== principal.userId || !access.allows(name)
+          || !currentGrants(options.config, latest).allows(name)) {
+          throw Object.assign(new Error("tool is not allowed by gateway policy"), { statusCode: 403, code: "ENTERPRISE_ACCESS_CHANGED" });
+        }
+      },
+    } : undefined;
+    let requestedTool: string | undefined;
+    if (managed && access && grants) {
+      reply.raw.setHeader("X-Gateway-Event-Id", requestId);
+      const body = request.body as { method?: unknown; params?: { name?: unknown } };
+      if (body?.method === "tools/call") {
+        const name = typeof body.params?.name === "string" ? access.resolveCall(body.params.name, delimiter) : undefined;
+        requestedTool = name;
+        if (!name || !access.allows(name) || !grants.allows(name)) {
+          const reason = name && grants.allows(name) ? "device_proof_unavailable" : "permission_denied";
+          options.auditLogger!.log({ requestId, userId: principal.userId, toolName: name ?? "gateway.unlisted",
+            status: "FORBIDDEN", statusCode: 403, durationMs: 0,
+            enterprise: { organization: managed.organization, revision: managed.revision, reason } });
+          return reply.code(403).send({ error: reason, event_id: requestId });
+        }
+      }
+    }
+    const requestToolRegistry = await options.requestToolRegistryBuilder.build(principal, request.log, token,
+      access && grants ? { access, grants, requestedTool } : undefined).catch(error => {
+        if (!managed) throw error;
+        return undefined;
+      });
+    if (!requestToolRegistry || (requestedTool && !requestToolRegistry.registry.getRouteMap().has(requestedTool))) {
+      await requestToolRegistry?.close();
+      if (managed && requestedTool) {
+        options.auditLogger!.log({ requestId, userId: principal.userId, toolName: requestedTool,
+          status: "ERROR", statusCode: 503, durationMs: 0,
+          enterprise: { organization: managed.organization, revision: managed.revision, reason: "upstream_unavailable" } });
+      }
+      return reply.code(503).send({ error: "upstream_unavailable", event_id: requestId });
+    }
     const virtualTools = options.jevVirtualRouter ? ["gateway.smart_dispatch"] : [];
     const accessPolicy = new ToolAccessPolicy({
       globalConfig: {
@@ -73,18 +133,16 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
         deny: options.config.toolPolicy.deny,
       },
       principal,
+      restriction: access?.allows,
     });
-    const requestContext = principal
-      ? {
-          requestId: request.id,
-          userId: principal.userId,
-          ...(principal.apiKeyId ? { apiKeyId: principal.apiKeyId } : {}),
-          ipAddress: request.ip,
-          userAgent: request.headers["user-agent"],
-        }
-      : undefined;
-
-    const delimiter = resolveMcpNamingDelimiter(request);
+    const requestContext = {
+      requestId,
+      ...(managed ? { enterprise: { organization: managed.organization, revision: managed.revision } } : {}),
+      userId: principal.userId,
+      ...(principal.apiKeyId ? { apiKeyId: principal.apiKeyId } : {}),
+      ipAddress: request.ip,
+      userAgent: managed ? undefined : request.headers["user-agent"],
+    };
 
     const server = createGatewayServer(
       requestToolRegistry.registry,
@@ -96,7 +154,7 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
       options.jevVirtualRouter,
       options.config.upstreams.filter(upstream => upstream.enabled && upstream.payloadContract === "agent-tools-cli-v1")
         .map(upstream => ({ upstreamId: upstream.id, toolPrefix: upstream.toolPrefix })),
-      { delimiter },
+      { delimiter, ...(managed ? { managed } : {}) },
     );
     const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     await server.connect(transport);

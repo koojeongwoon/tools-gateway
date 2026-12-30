@@ -6,6 +6,10 @@
 
 [Agent Kit 계획](../../agents-kit/docs/product/enterprise-development-plan.md) · [Tools Daemon 계획](../../tools-daemon/docs/enterprise-development-plan.md) · [기존 3개 프로젝트 합의](../../agents-kit/docs/product/three-component-implementation-plan.md). 세 저장소가 같은 상위 디렉터리에 있는 구조를 기준으로 연결했다.
 
+## 2026-12-29 구현 기록
+
+[회사 도구 접근 정책과 호출 이력 v1](enterprise-access-v1.md)에 서버 설정, 인가 범위와 검증 방법을 정리했다. 개인·조직 경로 구분, 도구별 제한, 감사 사건과 기기 보고 조회를 추가했다. 기기 필수 요청은 차단한다. 개별 요청의 실제 기기 증명, IAM 전체 등록부 대조, 정책 배포, 외부 전송 결과 수집은 남아 있다.
+
 ## 1. 현재 구현과 부족한 부분
 
 | 현재 확인한 기능 | 기업용으로 보강할 범위 |

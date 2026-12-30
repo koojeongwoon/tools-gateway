@@ -24,6 +24,7 @@ export type { GatewayRequestContext };
 
 export interface GatewayServerOptions {
   delimiter?: string;
+  managed?: { revision: number; organization: string; recheck(name: string): Promise<void> };
 }
 
 const argumentSanitizer = new ToolArgumentSanitizer({ strict: true });
@@ -111,7 +112,10 @@ export function createGatewayServer(
         const auditArguments = command === "api" ? { operation: apiOperation ?? "invalid" } : command ? { argvCount: Array.isArray(argsObj.argv) ? argsObj.argv.length : 0,
           attachmentCount: argsObj.files && typeof argsObj.files === "object" ? Object.keys(argsObj.files).length : 0,
           stdinPresent: Boolean(argsObj.stdin) } : argsObj;
-        return invocationContext.invoke(tool.publicName, auditArguments, async () => {
+        const managed = serverOptions?.managed;
+        const summary = managed ? { policyRevision: managed.revision, organization: managed.organization,
+          deviceProof: "unverified", externalInspection: "disabled" } : auditArguments;
+        return invocationContext.invoke(tool.publicName, summary, async () => {
           // Security Guardrail: Validate & sanitize tool invocation arguments
           if (command) validateAgentToolsArguments(command, argsObj);
           else argumentSanitizer.validate(argsObj);
@@ -131,7 +135,9 @@ export function createGatewayServer(
 
           if (!command) outboundSecretLeakGuard.validate(argsObj);
 
-          if (jevGuardrail) {
+          if (managed) {
+            await managed.recheck(tool.publicName);
+          } else if (jevGuardrail) {
             await jevGuardrail.validate(tool.publicName, command ? auditArguments : argsObj);
           }
 
@@ -152,7 +158,7 @@ export function createGatewayServer(
   }
 
   // Register Jev smart meta-dispatcher if enabled and there are callable tools
-  if (jevVirtualRouter && allowedTools.length > 0) {
+  if (!serverOptions?.managed && jevVirtualRouter && allowedTools.length > 0) {
     const metaTool = jevVirtualRouter.getVirtualToolDefinition();
     const isMetaAllowed = policy instanceof ToolAccessPolicy
       ? policy.allows(metaTool.name)
@@ -192,7 +198,8 @@ export function createGatewayServer(
 
             // Use Jev to decide target tool
             const decision = await jevVirtualRouter.route(intent, candidateTools);
-            const targetToolName = exposedToCanonical.get(decision.selectedTool) ?? decision.selectedTool;
+            const targetToolName = exposedToCanonical.get(decision.selectedTool);
+            if (!targetToolName) throw new Error("Target tool is not allowed by gateway policy");
 
             // Validate target tool access policy
             if (policy instanceof ToolAccessPolicy) {

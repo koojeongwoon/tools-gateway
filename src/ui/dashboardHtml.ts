@@ -80,11 +80,15 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
         <p style="color: #8b949e; font-size: 0.85rem;">내 기기가 보낸 로컬 작업 상태입니다. 기기 전체의 안전성이나 원격 도구 호출 허용을 뜻하지 않습니다.</p>
         <div id="devices-list" aria-live="polite">상태 확인 중…</div>
       </section>
+      <section class="card" id="enterprise" hidden>
+        <h2>회사 도구</h2>
+        <a style="color:var(--accent)" href="/enterprise">조직 정책과 호출 이력 확인하기 →</a>
+      </section>
       <!-- API Keys Section -->
       <section class="card">
         <h2>
           🔑 내 API Key 목록
-          <button class="btn btn-primary" onclick="openKeyModal()">+ 새 API Key 발급</button>
+          <button class="btn btn-primary" id="create-key" onclick="openKeyModal()">+ 새 API Key 발급</button>
         </h2>
         <div id="keys-list" style="margin-top: 1rem;">
           <p style="color: #8b949e; font-size: 0.85rem;">발급된 키가 없습니다.</p>
@@ -95,7 +99,7 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
       <section class="card">
         <h2>
           🔌 내 커스텀 MCP 서버 등록
-          <button class="btn btn-primary" onclick="openUpstreamModal()">+ 새 MCP 서버 등록</button>
+          <button class="btn btn-primary" id="create-upstream" onclick="openUpstreamModal()">+ 새 MCP 서버 등록</button>
         </h2>
         <p style="font-size: 0.8rem; color: #8b949e; margin-bottom: 0.8rem;">
           개인 Notion, 사내 사설 MCP 등을 등록하면 게이트웨이가 토큰을 안전하게 암호화(AES-256-GCM) 보관하고 통합 프록시합니다.
@@ -365,6 +369,13 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
         const res = await fetch('/api/v1/permissions');
         if (!res.ok) return;
         const data = await res.json();
+        document.getElementById('enterprise').hidden = !(data.enterprise || data.managed);
+        if (data.managed) {
+          document.getElementById('create-key').hidden = true;
+          document.getElementById('create-upstream').hidden = true;
+          permsDiv.textContent = '회사 도구에서 승인 범위와 차단 사유를 확인하세요. 기존 개인 연결은 보존됩니다.';
+          return;
+        }
         let html = '';
         if (data.tools && data.tools.length > 0) {
           html += '<div style="margin-bottom: 0.8rem;"><strong>허용된 공용 MCP 도구:</strong><br>';
