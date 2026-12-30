@@ -29,6 +29,17 @@ Vault -> ESO -> Gateway environment -> upstream Authorization header
 - Gateway Service는 `ClusterIP`를 유지하고 `/mcp`만 인증이 강제된 Traefik Ingress로 공개합니다.
 - 현재 범위는 `tools/list`와 `tools/call`입니다. prompts, resources, sampling, elicitation, tasks는 아직 중개하지 않습니다.
 
+### MCP 클라이언트 호환성
+
+`POST /mcp`에서 두 가지 연결 방식을 함께 지원합니다. SDK가 요청 본문과 HTTP 헤더를 검증하고 요청마다 독립된 서버를 구성합니다.
+
+| 프로토콜 | 연결 시 요청 | 도구 실행 |
+| --- | --- | --- |
+| `2026-07-28` | 필요하면 `server/discover`로 지원 버전과 기능 확인 | 각 요청에 버전과 클라이언트 정보를 포함해 `tools/list`, `tools/call` 실행 |
+| `2025-11-25` 및 SDK가 지원하는 이전 버전 | `initialize` 후 `notifications/initialized` 전송 | 협상한 버전으로 기존 Streamable HTTP 사용 |
+
+두 방식 모두 모든 POST에서 Bearer 토큰을 검증합니다. 탐색과 초기화에는 사용자별 업스트림 연결이나 위임 토큰 교환이 필요하지 않습니다. 도구 목록과 실행 권한은 요청별로 확인하며 목록 변경 알림과 장기 구독은 제공하지 않습니다. 신버전 요청은 `Mcp-Method`와 도구 호출의 `Mcp-Name`을 본문에 맞춰 보내야 합니다. 버전 헤더만 바꾸면 SDK가 불일치 오류를 반환할 수 있습니다.
+
 ## Database
 
 SaaS 데이터 계층을 활성화하면 Gateway는 기동 시 PostgreSQL 연결을 확인하고
@@ -184,7 +195,7 @@ pnpm start
 기본 endpoint:
 
 - MCP: `POST /mcp`
-- Public MCP: `POST https://tools-gateway.lynply.com/mcp` (Bearer API Key 필수)
+- Public MCP: `POST https://tools-gateway.lynply.com/mcp` (OAuth Bearer 액세스 토큰 필수)
 - Liveness: `GET /healthz`
 - PostgreSQL idle 연결과 각 Redis 소비자 연결의 `error` 이벤트를 처리한다.
   일시적인 의존성 중단은 연결 라이브러리가 복구하며, 프로세스를 종료하거나 업무 요청을
