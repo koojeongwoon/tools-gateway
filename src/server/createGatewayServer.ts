@@ -27,6 +27,19 @@ export interface GatewayServerOptions {
 const argumentSanitizer = new ToolArgumentSanitizer({ strict: true });
 const outboundSecretLeakGuard = new OutboundSecretLeakGuard();
 
+// Discovery and initialization describe the Gateway, never a user's upstreams.
+// The stateless endpoint does not publish tool-list change events.
+export function createGatewayProtocolServer(): McpServer {
+  return new McpServer(
+    {
+      name: "tools-gateway",
+      version: "0.1.0",
+      websiteUrl: "https://tools-gateway.lynply.com/",
+    },
+    { capabilities: { tools: { listChanged: false } } },
+  );
+}
+
 export function createGatewayServer(
   registry: ToolRegistry | ToolRouteMap,
   policy: ToolPolicy | ToolAccessPolicy,
@@ -41,14 +54,7 @@ export function createGatewayServer(
   const delimiter = serverOptions?.delimiter ?? ".";
   const schemas = new ToolSchemas();
 
-  const server = new McpServer(
-    {
-      name: "tools-gateway",
-      version: "0.1.0",
-      websiteUrl: "https://tools-gateway.lynply.com/",
-    },
-    { capabilities: { tools: {} } },
-  );
+  const server = createGatewayProtocolServer();
 
   const invocationContext = new ToolInvocationContext({
     requestContext,

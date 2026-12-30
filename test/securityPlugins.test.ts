@@ -32,11 +32,14 @@ describe("registerSecurityPlugins (AppSec - Helmet, CORS, Rate Limit)", () => {
       headers: {
         origin: "https://example.com",
         "access-control-request-method": "POST",
+        "access-control-request-headers": "authorization,mcp-protocol-version,mcp-method,mcp-name",
       },
     });
 
     expect(res.statusCode).toBe(204);
     expect(res.headers["access-control-allow-origin"]).toBe("https://example.com");
+    const allowed = String(res.headers["access-control-allow-headers"]).toLowerCase().split(/,\s*/);
+    expect(allowed).toEqual(expect.arrayContaining(["authorization", "mcp-protocol-version", "mcp-method", "mcp-name"]));
     await app.close();
   });
 

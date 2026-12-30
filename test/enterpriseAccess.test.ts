@@ -8,6 +8,7 @@ import { RequestToolRegistryBuilder } from "../src/application/requestToolRegist
 import { ToolRegistry } from "../src/upstream/toolRegistry.js";
 import type { UpstreamConnection } from "../src/upstream/upstreamConnection.js";
 import { enterpriseAccess, currentGrants } from "../src/domain/enterpriseAccess.js";
+import { modernRequest } from "./mcpHttpFixture.js";
 
 const oauthConfig = loadMcpOAuthConfig({ TOOLS_GATEWAY_TENANT_ID: "tenant", TOOLS_GATEWAY_SERVICE_ACCESS_ENFORCEMENT_ENABLED: "true" });
 function configuration() {
@@ -48,6 +49,62 @@ function setup(user = principal) {
 }
 
 describe("organization MCP restrictions", () => {
+  it("preserves delegation, scope checks and audit correlation on modern requests", async () => {
+    const f = setup();
+    const post = (method: string, params?: Record<string, unknown>) =>
+      f.app.inject({ method: "POST", url: "/mcp?delimiter=_", ...modernRequest(method, params) });
+    try {
+      const discovery = await post("server/discover");
+      expect(discovery.statusCode).toBe(200);
+      expect(discovery.json().result.supportedVersions).toContain("2026-07-28");
+      expect(discovery.body).not.toMatch(/alpha|beta|test-token/);
+      const denied = await post("tools/call", { name: "beta_search", arguments: {} });
+      expect(denied.statusCode).toBe(403);
+      expect(denied.json().event_id).toBe(denied.headers["x-gateway-event-id"]);
+      expect(f.exchange).not.toHaveBeenCalled();
+      const list = await post("tools/list");
+      expect(list.json().result.tools.map((t: { name: string }) => t.name)).toEqual(["alpha_search"]);
+      const call = await post("tools/call", { name: "alpha_search", arguments: { q: "PRIVATE-QUERY" } });
+      expect(call.json().result.content[0].text).toBe("done");
+      expect(f.callTool).toHaveBeenCalledTimes(1);
+      expect(f.exchange).toHaveBeenCalledTimes(2);
+      expect(f.exchange).toHaveBeenCalledWith("test-token", expect.objectContaining({ targetOrganizationId: "alpha" }));
+      expect(f.log).toHaveBeenCalledWith(expect.objectContaining({ status: "SUCCESS", requestId: call.headers["x-gateway-event-id"] }));
+      expect(JSON.stringify(f.log.mock.calls)).not.toMatch(/PRIVATE|test-token|beta/);
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it("rechecks modern calls after discovery even if a prior request was authorized", async () => {
+    const f = setup();
+    try {
+      await f.app.inject({ method: "POST", url: "/mcp", ...modernRequest("server/discover") });
+      f.verify.mockResolvedValueOnce(principal).mockResolvedValueOnce({ ...principal, scopes: [] });
+      const call = await f.app.inject({ method: "POST", url: "/mcp",
+        ...modernRequest("tools/call", { name: "alpha.search", arguments: {} }) });
+      expect(call.body).toContain("not allowed");
+      expect(f.callTool).not.toHaveBeenCalled();
+      expect(f.log).toHaveBeenCalledWith(expect.objectContaining({ status: "FORBIDDEN" }));
+    } finally {
+      await f.app.close();
+    }
+  });
+
+  it("does not dispatch a tool when the modern name header disagrees with the request", async () => {
+    const f = setup();
+    const call = modernRequest("tools/call", { name: "alpha.search", arguments: {} });
+    try {
+      const response = await f.app.inject({ method: "POST", url: "/mcp", payload: call.payload,
+        headers: { ...call.headers, "mcp-name": "beta.search" } });
+      expect(response.statusCode).toBe(400);
+      expect(response.json().error.code).toBe(-32020);
+      expect(f.callTool).not.toHaveBeenCalled();
+    } finally {
+      await f.app.close();
+    }
+  });
+
   it("keeps the public handshake free of customer data", async () => {
     const { app } = setup();
     const response = await app.inject({ method: "GET", url: new URL(oauthConfig.resourceMetadataUrl).pathname });

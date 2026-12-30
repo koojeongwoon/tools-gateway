@@ -1,14 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { currentGrants, enterpriseAccess } from "../domain/enterpriseAccess.js";
-import { NodeStreamableHTTPServerTransport } from "@modelcontextprotocol/node";
-import type { FastifyInstance, FastifyRequest } from "fastify";
+import { createMcpHandler, type McpServer } from "@modelcontextprotocol/server";
+import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { AuditLogger } from "../audit/auditLogger.js";
 import { bearerToken } from "../auth/keyVerifier.js";
 import type { McpOAuthConfig, McpOAuthVerifier } from "../auth/mcpOAuthVerifier.js";
 import type { RequestToolRegistryBuilder } from "../application/requestToolRegistryBuilder.js";
 import type { GatewayConfig } from "../config/upstreamConfig.js";
 import { ToolAccessPolicy } from "../domain/toolAccessPolicy.js";
-import { createGatewayServer } from "../server/createGatewayServer.js";
+import { createGatewayProtocolServer, createGatewayServer } from "../server/createGatewayServer.js";
 
 import type { JevGuardrail } from "../policy/jevGuardrail.js";
 import type { JevVirtualRouter } from "../jev/jevVirtualRouter.js";
@@ -37,6 +37,38 @@ export function resolveMcpNamingDelimiter(request: FastifyRequest): string {
     return "_";
   }
   return ".";
+}
+
+const protocolMethods = new Set([
+  "server/discover", "initialize", "notifications/initialized", "ping", "subscriptions/listen",
+]);
+
+async function serveMcpRequest(request: FastifyRequest, reply: FastifyReply, createServer: () => McpServer) {
+  if (reply.raw.destroyed) return;
+  // Fastify already parsed up to 24 MiB. Pass the object directly to the SDK
+  // instead of re-encoding all attachments in a second HTTP request body.
+  const headers = new Headers();
+  for (const [key, value] of Object.entries(request.headers)) {
+    if (value === undefined || key.startsWith(":")) continue;
+    if (Array.isArray(value)) {
+      for (const entry of value) headers.append(key, entry);
+    } else headers.set(key, value);
+  }
+  const abort = new AbortController();
+  const onDisconnect = () => abort.abort();
+  reply.raw.once("close", onDisconnect);
+  reply.raw.once("finish", () => reply.raw.off("close", onDisconnect));
+  const incoming = new Request(`${request.protocol}://${request.host || "localhost"}${request.url}`, {
+    method: request.method, headers, signal: abort.signal,
+  });
+  const handler = createMcpHandler(createServer, { maxSubscriptions: 0 });
+  try {
+    const response = await handler.fetch(incoming, { parsedBody: request.body });
+    // Fastify applies CORS and streams SSE. Keep the handler alive until flush.
+    if (!reply.raw.destroyed) await reply.send(response);
+  } finally {
+    await handler.close();
+  }
 }
 
 /** HTTP adapter for the Gateway-owned MCP protocol endpoint. */
@@ -91,10 +123,10 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
         }
       },
     } : undefined;
+    const body = request.body as { method?: unknown; params?: { name?: unknown } } | undefined;
     let requestedTool: string | undefined;
     if (managed && access && grants) {
       reply.raw.setHeader("X-Gateway-Event-Id", requestId);
-      const body = request.body as { method?: unknown; params?: { name?: unknown } };
       if (body?.method === "tools/call") {
         const name = typeof body.params?.name === "string" ? access.resolveCall(body.params.name, delimiter) : undefined;
         requestedTool = name;
@@ -106,6 +138,9 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
           return reply.code(403).send({ error: reason, event_id: requestId });
         }
       }
+    }
+    if (typeof body?.method === "string" && protocolMethods.has(body.method)) {
+      return serveMcpRequest(request, reply, createGatewayProtocolServer);
     }
     const requestToolRegistry = await options.requestToolRegistryBuilder.build(principal, request.log, token,
       access && grants ? { access, grants, requestedTool } : undefined).catch(error => {
@@ -152,7 +187,7 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
       userAgent: managed ? undefined : request.headers["user-agent"],
     };
 
-    const server = createGatewayServer(
+    await serveMcpRequest(request, reply, () => createGatewayServer(
       requestToolRegistry.registry,
       accessPolicy,
       undefined,
@@ -163,16 +198,7 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
       options.config.upstreams.filter(upstream => upstream.enabled && upstream.payloadContract === "agent-tools-cli-v1")
         .map(upstream => ({ upstreamId: upstream.id, toolPrefix: upstream.toolPrefix })),
       { delimiter, ...(managed ? { managed } : {}) },
-    );
-    const transport = new NodeStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
-    // McpServer.close() also closes its transport.
-    reply.raw.once("close", () => server.close().catch(() => {
-      request.log.warn("Failed to close MCP request server");
-    }));
-    await server.connect(transport);
-    if (reply.raw.destroyed) return;
-
-    await transport.handleRequest(request.raw, reply.raw, request.body);
+    ));
   });
 
   for (const method of ["GET", "DELETE"] as const) {
