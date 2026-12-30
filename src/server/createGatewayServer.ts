@@ -1,9 +1,6 @@
 import { AGENT_TOOL_COMMANDS, validateAgentToolsArguments, validateAgentToolsResult } from "../policy/agentToolsContract.js";
-import {
-  McpServer,
-  fromJsonSchema,
-  type JsonSchemaType,
-} from "@modelcontextprotocol/server";
+import { McpServer } from "@modelcontextprotocol/server";
+import { ToolSchemas } from "./toolSchemas.js";
 import type { ToolPolicy } from "../policy/toolPolicy.js";
 import type { ToolRegistry } from "../upstream/toolRegistry.js";
 import type { ScopeGuard } from "../auth/scopeGuard.js";
@@ -42,6 +39,7 @@ export function createGatewayServer(
   serverOptions?: GatewayServerOptions,
 ): McpServer {
   const delimiter = serverOptions?.delimiter ?? ".";
+  const schemas = new ToolSchemas();
 
   const server = new McpServer(
     {
@@ -94,14 +92,7 @@ export function createGatewayServer(
       {
         ...(tool.title ? { title: tool.title } : {}),
         ...(tool.description ? { description: tool.description } : {}),
-        inputSchema: fromJsonSchema(tool.inputSchema as JsonSchemaType),
-        ...(tool.outputSchema
-          ? {
-              outputSchema: fromJsonSchema(
-                tool.outputSchema as JsonSchemaType,
-              ),
-            }
-          : {}),
+        ...schemas.forTool(tool),
         ...(tool.annotations ? { annotations: tool.annotations } : {}),
       },
       async (arguments_) => {
@@ -182,7 +173,7 @@ export function createGatewayServer(
         exposedMetaName,
         {
           ...(metaTool.description !== undefined ? { description: metaTool.description } : {}),
-          inputSchema: fromJsonSchema(metaTool.inputSchema as JsonSchemaType),
+          ...schemas.forTool(metaTool),
         },
         async (arguments_) => {
           const argsObj = isArgumentsObject(arguments_) ? arguments_ : {};
