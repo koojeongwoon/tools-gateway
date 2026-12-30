@@ -3,7 +3,14 @@ import path from "node:path";
 import type { Pool } from "pg";
 import { maskSensitiveArguments } from "../policy/toolArgumentSanitizer.js";
 
+export interface EnterpriseDecision {
+  organization: string;
+  revision: number;
+  reason?: "device_proof_unavailable" | "permission_denied" | "authorization_changed" | "upstream_unavailable";
+}
+
 export interface ToolAuditLogEntry {
+  enterprise?: EnterpriseDecision | undefined;
   requestId?: string | undefined;
   userId: string;
   apiKeyId?: string | undefined;
@@ -97,7 +104,7 @@ export class AuditLogger {
       for (const entry of toProcess) {
         const maskedArgs = entry.arguments ? maskSensitiveArguments(entry.arguments) : null;
         valueRows.push(
-          `($${paramIndex}, $${paramIndex + 1}, $${paramIndex + 2}, $${paramIndex + 3}, $${paramIndex + 4}, $${paramIndex + 5}, $${paramIndex + 6}, $${paramIndex + 7}, $${paramIndex + 8}, $${paramIndex + 9}, $${paramIndex + 10}, $${paramIndex + 11}, $${paramIndex + 12}, $${paramIndex + 13}, $${paramIndex + 14})`,
+          `($${paramIndex}, $${paramIndex + 1}, $${paramIndex + 2}, $${paramIndex + 3}, $${paramIndex + 4}, $${paramIndex + 5}, $${paramIndex + 6}, $${paramIndex + 7}, $${paramIndex + 8}, $${paramIndex + 9}, $${paramIndex + 10}, $${paramIndex + 11}, $${paramIndex + 12}, $${paramIndex + 13}, $${paramIndex + 14}, $${paramIndex + 15})`,
         );
         values.push(
           entry.requestId ?? null,
@@ -115,15 +122,16 @@ export class AuditLogger {
           maskedArgs ? JSON.stringify(maskedArgs) : null,
           isValidIp(entry.ipAddress) ? entry.ipAddress : null,
           entry.userAgent ?? null,
+          entry.enterprise ? JSON.stringify(entry.enterprise) : null,
         );
-        paramIndex += 15;
+        paramIndex += 16;
       }
 
       await this.pool.query(
         `INSERT INTO tool_usage_logs (
           request_id, user_id, api_key_id, tool_name, status, status_code, duration_ms,
           request_bytes, response_bytes, input_tokens, output_tokens, credits_used, arguments,
-          ip_address, user_agent
+          ip_address, user_agent, enterprise_context
         ) VALUES ${valueRows.join(", ")}`,
         values,
       );

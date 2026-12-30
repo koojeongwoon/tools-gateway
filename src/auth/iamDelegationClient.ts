@@ -33,6 +33,7 @@ export class IamDelegationClient {
       `${this.iamUrl.replace(/\/$/, "")}/api/auth/oauth2/delegation-token`,
       {
         method: "POST",
+        redirect: "error",
         headers: {
           accept: "application/json",
           authorization: `Basic ${Buffer.from(`${this.actorClientId}:${this.actorClientSecret}`).toString("base64")}`,

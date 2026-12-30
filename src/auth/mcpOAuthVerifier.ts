@@ -58,7 +58,7 @@ export class McpOAuthVerifier {
     this.jwks = jwks;
   }
 
-  async verify(rawToken: string): Promise<AuthenticatedPrincipal | undefined> {
+  async verify(rawToken: string, managedUsers?: ReadonlySet<string>): Promise<AuthenticatedPrincipal | undefined> {
     try {
       const { payload } = await jwtVerify(rawToken, this.jwks, {
         issuer: this.config.issuer,
@@ -66,7 +66,7 @@ export class McpOAuthVerifier {
         algorithms: ["RS256"],
       });
       if (
-        payload.tenant_id !== this.config.tenantId
+        payload.cnf !== undefined || payload.tenant_id !== this.config.tenantId
         || typeof payload.sub !== "string"
         || payload.sub.length === 0
         || typeof payload.email !== "string"
@@ -123,12 +123,12 @@ export class McpOAuthVerifier {
                   FILTER (WHERE cu.tool_prefix IS NOT NULL), ARRAY[]::text[]) AS tool_patterns
            FROM users u
            LEFT JOIN user_tool_permissions p ON p.user_id = u.id
-           LEFT JOIN user_mcp_upstreams cu ON cu.user_id = u.id AND cu.is_enabled
+           LEFT JOIN user_mcp_upstreams cu ON cu.user_id = u.id AND cu.is_enabled AND $2::boolean
           WHERE u.id = $1
             AND u.is_active
             AND u.lifecycle_status = 'ACTIVE'
           GROUP BY u.id, u.system_role`,
-        [userId],
+        [userId, !managedUsers?.has(userId)],
       );
       const row = result.rows[0];
       if (!row) return undefined;

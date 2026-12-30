@@ -1,10 +1,12 @@
 import {
   type AuditLogger,
+  type EnterpriseDecision,
   calculateCredits,
   estimateTokens,
 } from "../audit/auditLogger.js";
 
 export interface GatewayRequestContext {
+  readonly enterprise?: EnterpriseDecision | undefined;
   readonly requestId?: string | undefined;
   readonly userId?: string | undefined;
   readonly apiKeyId?: string | undefined;
@@ -58,6 +60,7 @@ export class ToolInvocationContext {
           userId,
           apiKeyId,
           toolName,
+          enterprise: this.requestContext.enterprise,
           status: isError ? "ERROR" : "SUCCESS",
           statusCode: isError ? 500 : 200,
           durationMs,
@@ -103,6 +106,9 @@ export class ToolInvocationContext {
           userId,
           apiKeyId,
           toolName,
+          enterprise: this.requestContext.enterprise && (error as { code?: string })?.code === "ENTERPRISE_ACCESS_CHANGED"
+            ? { ...this.requestContext.enterprise, reason: "authorization_changed" }
+            : this.requestContext.enterprise,
           status,
           statusCode,
           durationMs,

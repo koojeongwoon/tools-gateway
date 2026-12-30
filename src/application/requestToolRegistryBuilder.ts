@@ -8,6 +8,9 @@ import type { UpstreamConnection } from "../upstream/upstreamConnection.js";
 import { validateSafeEndpointUrl } from "../policy/urlValidator.js";
 import type { IamDelegationClient } from "../auth/iamDelegationClient.js";
 
+import type { EnterpriseAccess } from "../domain/enterpriseAccess.js";
+import type { ToolAccessPolicy } from "../domain/toolAccessPolicy.js";
+
 export interface RequestLogger {
   warn(context: Record<string, unknown>, message: string): void;
   error(context: Record<string, unknown>, message: string): void;
@@ -53,20 +56,24 @@ export class RequestToolRegistryBuilder {
     principal: AuthenticatedPrincipal | undefined,
     logger: RequestLogger,
     subjectToken?: string,
+    restrictions?: { access: EnterpriseAccess; grants: ToolAccessPolicy; requestedTool?: string | undefined },
   ): Promise<RequestToolRegistry> {
     if (!principal) {
       return sharedRegistry(this.baseRegistry);
     }
 
-    if (this.delegatedUpstreams.length > 0 && (!subjectToken || !this.delegationClient)) {
+    const delegated = restrictions ? this.delegatedUpstreams.filter(upstream =>
+      (!restrictions.requestedTool || restrictions.requestedTool.startsWith(upstream.toolPrefix + "."))
+      && restrictions.access.allowDelegation(upstream, restrictions.grants)) : this.delegatedUpstreams;
+    if (delegated.length > 0 && (!subjectToken || !this.delegationClient)) {
       throw new Error("Gateway delegation is not configured for this authenticated request");
     }
 
-    const customUpstreams = this.customUpstreams
+    const customUpstreams = this.customUpstreams && !restrictions?.access.organization
       ? await this.customUpstreams.list(principal.userId)
       : [];
-    const enabled = customUpstreams.filter((upstream) => upstream.isEnabled);
-    if (this.delegatedUpstreams.length === 0 && enabled.length === 0) {
+    const enabled = customUpstreams.filter((upstream) => upstream.isEnabled && (!restrictions || restrictions.access.allowCustom(upstream.toolPrefix)));
+    if (delegated.length === 0 && enabled.length === 0) {
       return sharedRegistry(this.baseRegistry);
     }
 
@@ -75,14 +82,14 @@ export class RequestToolRegistryBuilder {
     const activeCustomPrefixes: string[] = [];
 
     try {
-      for (const upstream of this.delegatedUpstreams) {
+      for (const upstream of delegated) {
         if (upstream.auth.mode !== "gateway-delegation") continue;
         const accessToken = await this.delegationClient!.exchange(subjectToken!, upstream.auth);
         const connection = await this.connectionFactory(upstream, {
           Authorization: `Bearer ${accessToken}`,
         });
-        await registry.addRoute(connection);
         connections.push(connection);
+        await registry.addRoute(connection);
       }
     } catch (error) {
       await Promise.all(connections.map((connection) => connection.close()));
