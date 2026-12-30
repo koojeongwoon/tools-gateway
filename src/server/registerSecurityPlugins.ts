@@ -52,7 +52,10 @@ export async function registerSecurityPlugins(
   await app.register(cors, {
     origin: allowOrigin,
     methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "X-Session-ID", "Mcp-Session-Id"],
+    allowedHeaders: [
+      "Content-Type", "Authorization", "X-Session-ID", "Mcp-Session-Id",
+      "Mcp-Protocol-Version", "Mcp-Method", "Mcp-Name",
+    ],
     credentials: true,
   });
 
