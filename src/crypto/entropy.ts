@@ -24,9 +24,13 @@ export function calculateShannonEntropy(str: string): number {
     frequencies.set(char, (frequencies.get(char) ?? 0) + 1);
   }
 
-  const len = str.length;
+  return entropyFromCounts(frequencies.values(), str.length);
+}
+
+function entropyFromCounts(counts: Iterable<number>, len: number): number {
   let entropy = 0;
-  for (const count of frequencies.values()) {
+  for (const count of counts) {
+    if (!count) continue;
     const p = count / len;
     entropy -= p * Math.log2(p);
   }
@@ -61,7 +65,40 @@ export function isHighEntropyString(
 /**
  * Regular expression matching potential alphanumeric/base64/hex tokens
  */
-const POTENTIAL_SECRET_TOKEN_REGEX = /(?:[A-Za-z0-9+/=_-]{16,})/g;
+const alphabet = /[A-Za-z0-9+/=_-]/;
+const POTENTIAL_SECRET_TOKEN_REGEX = new RegExp(alphabet.source + "{16,}", "g");
+const tokenByte = Uint8Array.from({ length: 128 }, (_, code) => Number(alphabet.test(String.fromCharCode(code))));
+
+/** Same policy as findHighEntropyTokens, without retaining matches or the
+ * document. A token can cross any number of chunks. Drain even after a match
+ * so the caller can still distinguish a UTF-8 file from binary data.
+ */
+export function containsHighEntropyToken(chunks: Iterable<string>): boolean {
+  const counts = new Uint32Array(128);
+  let length = 0;
+  let prefix = "";
+  const matches = () => length <= 36
+    ? isHighEntropyString(prefix)
+    : entropyFromCounts(counts, length) >= DEFAULT_ENTROPY_THRESHOLD;
+  let found = false;
+  for (const text of chunks) {
+    if (found) continue;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (tokenByte[code]) {
+        if (length < 36) prefix += text[i]; // preserve the UUID exemption
+        counts[code]!++;
+        length++;
+      } else if (length) {
+        if (matches()) { found = true; break; }
+        counts.fill(0);
+        length = 0;
+        prefix = "";
+      }
+    }
+  }
+  return found || matches();
+}
 
 /**
  * Extracts candidate high-entropy tokens from a text string.

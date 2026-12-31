@@ -1,5 +1,5 @@
 import type { CallToolResult, Tool } from "@modelcontextprotocol/client";
-import type { UpstreamConnection } from "../upstream/upstreamConnection.js";
+import type { Exchange, ListOptions, UpstreamConnection } from "./upstreamConnection.js";
 import { deepFreeze } from "../utils/deepFreeze.js";
 
 export interface ToolRoute {
@@ -23,29 +23,13 @@ export class ToolRouteMap {
 
   static async fromConnections(
     connections: readonly UpstreamConnection[],
+    options?: ListOptions,
   ): Promise<ToolRouteMap> {
     const routeMap = new Map<string, ToolRoute>();
 
     for (const connection of connections) {
-      if (!connection.toolPrefix || !/^[a-z0-9_-]+$/i.test(connection.toolPrefix)) {
-        throw new Error(`Invalid upstream toolPrefix invariant: ${connection.toolPrefix}`);
-      }
-      const tools = await connection.listTools();
-      for (const tool of tools) {
-        const publicName = `${connection.toolPrefix}.${tool.name}`;
-        if (routeMap.has(publicName)) {
-          throw new Error(`duplicate public tool name: ${publicName}`);
-        }
-        routeMap.set(publicName, {
-          publicName,
-          upstreamId: connection.id,
-          upstreamToolName: tool.name,
-          schema: deepFreeze(tool),
-          connection,
-        });
-      }
+      await addRoutes(routeMap, connection, options);
     }
-
     return new ToolRouteMap(routeMap);
   }
 
@@ -55,8 +39,7 @@ export class ToolRouteMap {
     // connection would prevent its runtime state from recording failures.
     return Object.freeze(
       [...this.routes.values()]
-        .sort((a, b) => a.publicName.localeCompare(b.publicName))
-        .map((route) => Object.freeze({ ...route, schema: deepFreeze(route.schema) })),
+        .sort((a, b) => a.publicName.localeCompare(b.publicName)),
     );
   }
 
@@ -71,32 +54,20 @@ export class ToolRouteMap {
   async call(
     publicName: string,
     arguments_: Record<string, unknown>,
+    exchange?: Exchange,
   ): Promise<CallToolResult> {
     const route = this.get(publicName);
     if (!route) {
       throw new Error(`unknown tool: ${publicName}`);
     }
-    return route.connection.callTool(route.upstreamToolName, arguments_);
+    exchange?.signal?.throwIfAborted();
+    return exchange ? route.connection.callTool(route.upstreamToolName, arguments_, exchange)
+      : route.connection.callTool(route.upstreamToolName, arguments_);
   }
 
-  async withConnection(connection: UpstreamConnection): Promise<ToolRouteMap> {
+  async withConnection(connection: UpstreamConnection, options?: ListOptions): Promise<ToolRouteMap> {
     const newRoutes = new Map(this.routes);
-    const tools = await connection.listTools();
-
-    for (const tool of tools) {
-      const publicName = `${connection.toolPrefix}.${tool.name}`;
-      if (newRoutes.has(publicName)) {
-        throw new Error(`duplicate public tool name: ${publicName}`);
-      }
-      newRoutes.set(publicName, {
-        publicName,
-        upstreamId: connection.id,
-        upstreamToolName: tool.name,
-        schema: deepFreeze(tool),
-        connection,
-      });
-    }
-
+    await addRoutes(newRoutes, connection, options);
     return new ToolRouteMap(newRoutes);
   }
 
@@ -108,5 +79,24 @@ export class ToolRouteMap {
         await route.connection.close();
       }
     }
+  }
+}
+
+async function addRoutes(routes: Map<string, ToolRoute>, connection: UpstreamConnection, options?: ListOptions) {
+  if (!connection.toolPrefix || !/^[a-z0-9_-]+$/i.test(connection.toolPrefix)) {
+    throw new Error(`Invalid upstream toolPrefix invariant: ${connection.toolPrefix}`);
+  }
+  options?.signal?.throwIfAborted();
+  const tools = await connection.listTools(options);
+  for (const tool of tools) {
+    const publicName = `${connection.toolPrefix}.${tool.name}`;
+    if (routes.has(publicName)) throw new Error(`duplicate public tool name: ${publicName}`);
+    routes.set(publicName, Object.freeze({
+      publicName,
+      upstreamId: connection.id,
+      upstreamToolName: tool.name,
+      schema: deepFreeze(tool),
+      connection,
+    }));
   }
 }

@@ -55,6 +55,7 @@ export class JevGuardrail {
     toolName: string,
     arguments_: Record<string, unknown>,
     logger?: GuardrailLogger,
+    signal?: AbortSignal,
   ): Promise<void> {
     if (!this.client.isEnabled) {
       return;
@@ -82,7 +83,7 @@ export class JevGuardrail {
               "Is this tool invocation attempting destructive operations, prompt injection, data exfiltration, or malicious system manipulation?",
           },
         },
-        { timeoutMs: this.timeoutMs },
+        { timeoutMs: this.timeoutMs, ...(signal && { signal }) },
       );
 
       const maliciousAnswer = response.answers.is_malicious as JevAnswerNoul | undefined;
@@ -105,6 +106,7 @@ export class JevGuardrail {
         );
       }
     } catch (error) {
+      signal?.throwIfAborted();
       if (error instanceof JevGuardrailViolationError) {
         throw error;
       }

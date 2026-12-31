@@ -1,5 +1,6 @@
-import { findHighEntropyTokens } from "../crypto/entropy.js";
-import { normalizeUnicodeAndWhitespace } from "./toolArgumentSanitizer.js";
+import { containsHighEntropyToken, findHighEntropyTokens } from "../crypto/entropy.js";
+import { normalizeUnicodeAndWhitespace, stripInvisible } from "./toolArgumentSanitizer.js";
+import { attachmentText } from "./attachmentEncoding.js";
 
 const SENSITIVE_ARGUMENT_KEY_PATTERNS = [
   /password/i,
@@ -29,6 +30,16 @@ export class SecretEgressBlockedError extends Error {
  * upstream connection receives the request.
  */
 export class OutboundSecretLeakGuard {
+  validateAttachment(encoded: string): void {
+    try {
+      if (containsHighEntropyToken(normalizedChunks(attachmentText(encoded)))) throw new SecretEgressBlockedError("document");
+    } catch (error) {
+      // Preserve the CLI contract: binary files are not interpreted as text.
+      if (error instanceof TypeError && "code" in error && error.code === "ERR_ENCODING_INVALID_ENCODED_DATA") return;
+      throw error;
+    }
+  }
+
   validate(arguments_: Record<string, unknown>): void {
     this.traverse(arguments_, "");
   }
@@ -64,4 +75,19 @@ export class OutboundSecretLeakGuard {
       }
     }
   }
+}
+
+function* normalizedChunks(chunks: Iterable<string>) {
+  let carry = "";
+  for (const chunk of chunks) {
+    const text = (carry + chunk).normalize("NFKC");
+    // Keep the final starter with its combining marks until the next chunk.
+    // Whitespace is already a token boundary, so it need not be collapsed.
+    const boundary = text.search(/[^\p{M}]\p{M}*$/u);
+    if (boundary < 0) { carry = ""; yield text; continue; }
+    if (text.length - boundary > 65536) throw new Error("Excessive Unicode combining sequence");
+    carry = text.slice(boundary);
+    yield stripInvisible(text.slice(0, boundary));
+  }
+  yield stripInvisible(carry);
 }

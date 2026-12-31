@@ -18,17 +18,14 @@ export class SanitizationViolationError extends Error {
 export function normalizeUnicodeAndWhitespace(text: string): string {
   if (!text || typeof text !== "string") return text;
 
-  return text
-    // 1. Unicode NFKC normalization (turns full-width characters into standard ASCII)
-    .normalize("NFKC")
-    // 2. Remove invisible zero-width characters and directional overrides
-    // \u200B (ZWSP), \u200C (ZWNJ), \u200D (ZWJ), \uFEFF (BOM), \u200E/\u200F (LTR/RTL marks), \u2060 (word joiner)
-    .replace(/[\u200B-\u200D\uFEFF\u200E\u200F\u2060]/g, "")
-    // 3. Convert all non-standard spaces (\u00A0 NBSP, \u3000 ideographic space, \u2000-\u200A) to standard space
+  return stripInvisible(text.normalize("NFKC"))
     .replace(/[\u00A0\u3000\u2000-\u200A]/g, " ")
-    // 4. Collapse multiple spaces into single space and trim edges
     .replace(/\s+/g, " ")
     .trim();
+}
+
+export function stripInvisible(text: string) {
+  return text.replace(/[\u200B-\u200D\uFEFF\u200E\u200F\u2060]/g, "");
 }
 
 /**

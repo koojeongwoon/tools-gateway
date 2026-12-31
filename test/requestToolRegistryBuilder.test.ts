@@ -68,8 +68,8 @@ describe("RequestToolRegistryBuilder", () => {
 
     const result = await builder.build(principal, logger, "gateway-user-jwt");
 
-    expect(exchange).toHaveBeenCalledWith("gateway-user-jwt", delegated.auth);
-    expect(factory).toHaveBeenCalledWith(delegated, { Authorization: "Bearer knowledge-jwt" });
+    expect(exchange).toHaveBeenCalledWith("gateway-user-jwt", delegated.auth, undefined);
+    expect(factory).toHaveBeenCalledWith(delegated, { Authorization: "Bearer knowledge-jwt" }, expect.objectContaining({ principal }));
     expect(result.registry.list().map((tool) => tool.publicName)).toEqual(["knowledge.search"]);
     await result.close();
     expect(connection.close).toHaveBeenCalledOnce();
@@ -136,7 +136,7 @@ describe("RequestToolRegistryBuilder", () => {
     expect(result.activeCustomPrefixes).toEqual(["github"]);
     expect(factory).toHaveBeenCalledWith(expect.objectContaining({ endpoint: "https://mcp.example.com/mcp" }), {
       Authorization: "Bearer secret-token",
-    });
+    }, expect.objectContaining({ principal }));
     await result.close();
     expect(connection.close).toHaveBeenCalledOnce();
   });
@@ -182,5 +182,32 @@ describe("RequestToolRegistryBuilder", () => {
     expect(endpointValidator).toHaveBeenCalledWith("https://mcp.example.com/mcp");
     expect(source.getDecryptedAuthValue).not.toHaveBeenCalled();
     expect(factory).not.toHaveBeenCalled();
+  });
+
+  it("waits for sibling connections after close fails and never closes twice", async () => {
+    let resolve!: () => void;
+    const waiting = new Promise<void>(done => { resolve = done; });
+    const first = vi.fn().mockRejectedValue(new Error("Already disconnected"));
+    const second = vi.fn().mockReturnValue(waiting);
+    const source = {
+      list: async () => [customUpstream(), customUpstream({ id: "custom-2", toolPrefix: "docs" })],
+      getDecryptedAuthValue: async () => undefined,
+    };
+    const builder = new RequestToolRegistryBuilder(emptyRegistry(), source, async config => ({
+      id: config.id, toolPrefix: config.toolPrefix, listTools: async () => [], callTool: vi.fn(),
+      close: config.id === "custom-1" ? first : second,
+    }), async () => undefined);
+    const view = await builder.build(principal, logger);
+    const closing = view.close();
+    const settled = vi.fn();
+    const finished = closing.catch(settled);
+    await new Promise(done => setImmediate(done));
+    expect(settled).not.toHaveBeenCalled();
+    expect(view.close()).toBe(closing);
+    resolve();
+    await finished;
+    expect(settled).toHaveBeenCalledWith(expect.objectContaining({ message: "Already disconnected" }));
+    expect(first).toHaveBeenCalledOnce();
+    expect(second).toHaveBeenCalledOnce();
   });
 });

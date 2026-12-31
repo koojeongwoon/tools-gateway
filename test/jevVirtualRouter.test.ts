@@ -202,7 +202,7 @@ describe("JevVirtualRouter", () => {
       },
     });
 
-    expect(callTool).toHaveBeenCalledWith("read_doc", { pageId: "arch-101" });
+    expect(callTool).toHaveBeenCalledWith("read_doc", { pageId: "arch-101" }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
     const textOutputs = (callResult.content as Array<{ type: string; text: string }>).map((c) => c.text);
     expect(textOutputs[0]).toContain("Jev Dispatcher: routed to test.read_doc");
     expect(textOutputs[1]).toContain("Invoked read_doc with {\"pageId\":\"arch-101\"}");

@@ -69,7 +69,7 @@ describe("MCP gateway server", () => {
       arguments: { path: "README.md" },
     });
     expect(result.content).toEqual([{ type: "text", text: "forwarded" }]);
-    expect(callTool).toHaveBeenCalledWith("get_file", { path: "README.md" });
+    expect(callTool).toHaveBeenCalledWith("get_file", { path: "README.md" }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
 
     await client.close();
     await server.close();
@@ -134,7 +134,7 @@ describe("MCP gateway server", () => {
       arguments: { path: "README.md" },
     });
     expect(result.content).toEqual([{ type: "text", text: "forwarded-via-underscore" }]);
-    expect(callTool).toHaveBeenCalledWith("get_file", { path: "README.md" });
+    expect(callTool).toHaveBeenCalledWith("get_file", { path: "README.md" }, expect.objectContaining({ signal: expect.any(AbortSignal) }));
 
     await client.close();
     await server.close();

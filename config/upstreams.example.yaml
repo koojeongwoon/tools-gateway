@@ -6,6 +6,12 @@ upstreams:
     transport: streamable-http
     enabled: true
     timeoutMs: 30000
+    # Optional. Review existing example.* grants before enabling catalog entries.
+    # catalog:
+    #   prompts: [summary]
+    #   resources:
+    #     - name: guide
+    #       uri: "kb://internal/doc"
     auth:
       mode: provider-credential
     headers:

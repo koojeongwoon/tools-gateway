@@ -1,4 +1,5 @@
 /** Typed data transport for the operator-bound agent-tools upstream only. */
+import { base64Size } from "./attachmentEncoding.js";
 import { OutboundSecretLeakGuard } from "./outboundSecretLeakGuard.js";
 const secretGuard = new OutboundSecretLeakGuard();
 const MiB = 1024 * 1024;
@@ -21,11 +22,11 @@ function integer(value: unknown, max: number, min = 0): void {
 }
 function ref(value: unknown): void { if (typeof value !== 'string' || !/^[a-f0-9]{32}$/.test(value)) reject(); }
 function sha(value: unknown): void { if (typeof value !== 'string' || !/^[a-f0-9]{64}$/.test(value)) reject(); }
-function content(value: unknown, max = 8 * MiB): Buffer {
+function contentSize(value: unknown, max = 8 * MiB): number {
   if (typeof value !== 'string' || value.length > Math.ceil(max / 3) * 4) reject();
-  const raw = Buffer.from(value as string, 'base64');
-  if (raw.length > max || raw.toString('base64') !== value) reject();
-  return raw;
+  const size = base64Size(value);
+  if (size === undefined || size > max) reject();
+  return size;
 }
 export function validateAgentToolsApiArguments(envelope: Record<string, unknown>): void {
   fields(envelope, ['operation', 'arguments'], ['operation', 'arguments']);
@@ -43,7 +44,7 @@ export function validateAgentToolsApiArguments(envelope: Record<string, unknown>
     else {
       ref(args.reference);
       if ('offset' in args) integer(args.offset, 512 * MiB);
-      if (op === 'blob.append' && content(args.content, MiB).length === 0) reject();
+      if (op === 'blob.append' && contentSize(args.content, MiB) === 0) reject();
       if (op === 'blob.read') integer(args.length, MiB, 1);
     }
   } else if (op === 'broker.json') {
@@ -72,7 +73,7 @@ export function validateAgentToolsApiArguments(envelope: Record<string, unknown>
     try { target = new URL(args.url as string); } catch { reject(); }
     if (target.protocol !== 'https:' || target.username || target.password || target.hash || target.port) reject();
     if (('content' in args) === ('content_ref' in args)) reject();
-    if ('content' in args) content(args.content); else ref(args.content_ref);
+    if ('content' in args) contentSize(args.content); else ref(args.content_ref);
     const headers = object(args.headers ?? {});
     if (Object.keys(headers).length > 4) reject();
     const names = new Set<string>();
@@ -116,10 +117,10 @@ export function validateAgentToolsApiResult(value: Record<string, unknown>): voi
   fields(value, ['ok', 'kind', 'content', 'content_ref', 'content_size', 'sha256', 'status_code', 'headers'], ['ok', 'kind']);
   if (!['json', 'bytes', 'response'].includes(value.kind as string) || ('content' in value) === ('content_ref' in value)) reject();
   if ('content' in value) {
-    const raw = content(value.content);
+    contentSize(value.content);
     if ('content_size' in value || 'sha256' in value) reject();
     // JSON bytes remain encoded to preserve 64-bit IDs through the Node transport.
-    if (value.kind === 'json') { try { JSON.parse(raw.toString('utf8')); } catch { reject(); } }
+    if (value.kind === 'json') { try { JSON.parse(Buffer.from(value.content as string, 'base64').toString('utf8')); } catch { reject(); } }
   } else { ref(value.content_ref); integer(value.content_size, 64 * MiB); sha(value.sha256); }
   if (value.kind === 'response') {
     integer(value.status_code, 599, 100);

@@ -18,7 +18,7 @@ export class IamDelegationClient {
     private readonly fetchImpl: Fetch = fetch,
   ) {}
 
-  async exchange(subjectToken: string, target: GatewayDelegation): Promise<string> {
+  async exchange(subjectToken: string, target: GatewayDelegation, signal?: AbortSignal): Promise<string> {
     const body = new URLSearchParams({
       grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
       subject_token: subjectToken,
@@ -40,7 +40,7 @@ export class IamDelegationClient {
           "content-type": "application/x-www-form-urlencoded",
         },
         body,
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]) : AbortSignal.timeout(this.timeoutMs),
       },
     );
     if (!response.ok) throw new IamDelegationError(response.status);

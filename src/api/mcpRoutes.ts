@@ -1,13 +1,19 @@
 import { randomUUID } from "node:crypto";
-import { currentGrants, enterpriseAccess } from "../domain/enterpriseAccess.js";
-import { createMcpHandler, type McpServer } from "@modelcontextprotocol/server";
-import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { currentGrants } from "../domain/enterpriseAccess.js";
+import { CatalogService } from "../application/catalogService.js";
+import { CatalogSubscriptions, type ChangeFilter } from "../application/catalogSubscriptions.js";
+import { ToolInvocationContext } from "../domain/toolInvocationContext.js";
+import { GatewayDiscovery } from "../application/gatewayDiscovery.js";
+import { registerCatalogHandlers } from "../server/catalogHandlers.js";
+import { requestLifetime, serveMcpRequest, withRegistry, type ListenRequest } from "./mcpHttp.js";
+import { MCP_BODY_LIMIT, mcpBodyBudget } from "./mcpBodyBudget.js";
+import { LegacyCancellation } from "./legacyCancellation.js";
+import type { FastifyInstance, FastifyRequest } from "fastify";
 import type { AuditLogger } from "../audit/auditLogger.js";
 import { bearerToken } from "../auth/keyVerifier.js";
 import type { McpOAuthConfig, McpOAuthVerifier } from "../auth/mcpOAuthVerifier.js";
 import type { RequestToolRegistryBuilder } from "../application/requestToolRegistryBuilder.js";
 import type { GatewayConfig } from "../config/upstreamConfig.js";
-import { ToolAccessPolicy } from "../domain/toolAccessPolicy.js";
 import { createGatewayProtocolServer, createGatewayServer } from "../server/createGatewayServer.js";
 
 import type { JevGuardrail } from "../policy/jevGuardrail.js";
@@ -15,6 +21,7 @@ import type { JevVirtualRouter } from "../jev/jevVirtualRouter.js";
 
 export interface McpRoutesOptions {
   config: GatewayConfig;
+  subscriptions?: CatalogSubscriptions;
   oauthConfig: McpOAuthConfig;
   oauthVerifier: Pick<McpOAuthVerifier, "verify">;
   requestToolRegistryBuilder: Pick<RequestToolRegistryBuilder, "build">;
@@ -39,40 +46,19 @@ export function resolveMcpNamingDelimiter(request: FastifyRequest): string {
   return ".";
 }
 
-const protocolMethods = new Set([
-  "server/discover", "initialize", "notifications/initialized", "ping", "subscriptions/listen",
-]);
+const catalogMethods = new Set(["resources/list", "resources/templates/list", "resources/read", "prompts/list", "prompts/get"]);
 
-async function serveMcpRequest(request: FastifyRequest, reply: FastifyReply, createServer: () => McpServer) {
-  if (reply.raw.destroyed) return;
-  // Fastify already parsed up to 24 MiB. Pass the object directly to the SDK
-  // instead of re-encoding all attachments in a second HTTP request body.
-  const headers = new Headers();
-  for (const [key, value] of Object.entries(request.headers)) {
-    if (value === undefined || key.startsWith(":")) continue;
-    if (Array.isArray(value)) {
-      for (const entry of value) headers.append(key, entry);
-    } else headers.set(key, value);
-  }
-  const abort = new AbortController();
-  const onDisconnect = () => abort.abort();
-  reply.raw.once("close", onDisconnect);
-  reply.raw.once("finish", () => reply.raw.off("close", onDisconnect));
-  const incoming = new Request(`${request.protocol}://${request.host || "localhost"}${request.url}`, {
-    method: request.method, headers, signal: abort.signal,
-  });
-  const handler = createMcpHandler(createServer, { maxSubscriptions: 0 });
-  try {
-    const response = await handler.fetch(incoming, { parsedBody: request.body });
-    // Fastify applies CORS and streams SSE. Keep the handler alive until flush.
-    if (!reply.raw.destroyed) await reply.send(response);
-  } finally {
-    await handler.close();
-  }
+function isId(value: unknown): value is string | number {
+  return (typeof value === "string" && value.length <= 256) || typeof value === "number";
 }
 
 /** HTTP adapter for the Gateway-owned MCP protocol endpoint. */
 export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOptions): void {
+  const subscriptions = options.subscriptions ?? new CatalogSubscriptions();
+  const cancellations = new LegacyCancellation();
+  app.addHook("preClose", async () => subscriptions.shutdown());
+  const contracts = options.config.upstreams.filter(upstream => upstream.enabled && upstream.payloadContract === "agent-tools-cli-v1")
+    .map(upstream => ({ upstreamId: upstream.id, toolPrefix: upstream.toolPrefix }));
   const policy = options.config.enterprisePolicy;
   const managedUsers = policy && new Set(policy.organizations.flatMap(org => org.userIds));
   if (policy) {
@@ -96,10 +82,10 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
         device_proof: "unsupported", authorization: "per_request" } } : {}),
     }));
 
-  app.post("/mcp", { bodyLimit: 24 * 1024 * 1024 }, async (request, reply) => {
+  app.post("/mcp", { bodyLimit: MCP_BODY_LIMIT, preParsing: mcpBodyBudget() }, async (request, reply) => {
     const token = bearerToken(request.headers.authorization);
     const principal = token ? await options.oauthVerifier.verify(token, managedUsers) : undefined;
-    if (!principal) {
+    if (!principal || !token) {
       return reply
         .header(
           "WWW-Authenticate",
@@ -109,23 +95,34 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
         .send({ error: "Unauthorized" });
     }
 
-    const access = enterpriseAccess(options.config, principal.userId);
-    const requestId = access?.organization ? randomUUID() : request.id;
     const delimiter = resolveMcpNamingDelimiter(request);
-    const grants = access && currentGrants(options.config, principal);
+    const discovery = new GatewayDiscovery({
+      config: options.config, requestToolRegistryBuilder: options.requestToolRegistryBuilder,
+      smartDispatch: !!options.jevVirtualRouter,
+    }, principal, delimiter);
+    const { access, grants, catalog, canListen } = discovery;
+    const requestId = access?.organization ? randomUUID() : request.id;
+    const reverify = async () => {
+      const latest = await options.oauthVerifier.verify(token, managedUsers);
+      if (!latest || latest.userId !== principal.userId) throw new Error("Access expired");
+      return latest;
+    };
     const managed = access?.organization ? {
       organization: access.organization, revision: access.revision,
       async recheck(name: string) {
-        const latest = token && await options.oauthVerifier.verify(token, managedUsers);
+        const latest = await options.oauthVerifier.verify(token, managedUsers);
         if (!latest || latest.userId !== principal.userId || !access.allows(name)
           || !currentGrants(options.config, latest).allows(name)) {
           throw Object.assign(new Error("tool is not allowed by gateway policy"), { statusCode: 403, code: "ENTERPRISE_ACCESS_CHANGED" });
         }
       },
     } : undefined;
-    const body = request.body as { method?: unknown; params?: { name?: unknown } } | undefined;
+    const body = request.body as {
+      method?: unknown; id?: unknown; jsonrpc?: unknown;
+      params?: { name?: unknown; uri?: unknown; requestId?: unknown; notifications?: ChangeFilter };
+    } | undefined;
     let requestedTool: string | undefined;
-    if (managed && access && grants) {
+    if (managed && access) {
       reply.raw.setHeader("X-Gateway-Event-Id", requestId);
       if (body?.method === "tools/call") {
         const name = typeof body.params?.name === "string" ? access.resolveCall(body.params.name, delimiter) : undefined;
@@ -139,66 +136,79 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
         }
       }
     }
-    if (typeof body?.method === "string" && protocolMethods.has(body.method)) {
-      return serveMcpRequest(request, reply, createGatewayProtocolServer);
+    if (reply.raw.destroyed) return;
+    const method = typeof body?.method === "string" ? body.method : "";
+    const legacy = !request.headers["mcp-method"] && !request.headers["mcp-protocol-version"]?.toString().startsWith("2026-");
+    if (method === "notifications/cancelled" && legacy && body?.jsonrpc === "2.0"
+        && body.id === undefined && isId(body.params?.requestId)) {
+      cancellations.cancel(token, body.params.requestId);
+      return reply.code(202).send();
     }
-    const requestToolRegistry = await options.requestToolRegistryBuilder.build(principal, request.log, token,
-      access && grants ? { access, grants, requestedTool } : undefined).catch(error => {
-        if (!managed) throw error;
-        return undefined;
-      });
-    if (!requestToolRegistry || (requestedTool && !requestToolRegistry.registry.getRouteMap().has(requestedTool))) {
-      await requestToolRegistry?.close();
-      if (managed && requestedTool) {
-        options.auditLogger!.log({ requestId, userId: principal.userId, toolName: requestedTool,
-          status: "ERROR", statusCode: 503, durationMs: 0,
-          enterprise: { organization: managed.organization, revision: managed.revision, reason: "upstream_unavailable" } });
+    const legacyId = legacy && isId(body?.id) && ["tools/call", "prompts/get", "resources/read"].includes(method)
+      ? body.id : undefined;
+    const lifetime = requestLifetime(reply, cancellations, token, legacyId);
+    const { signal } = lifetime;
+    let listen: ListenRequest | undefined;
+    try {
+      if (method === "subscriptions/listen" && canListen) {
+        const filter = body?.params?.notifications ?? {};
+        const lease = subscriptions.acquire(principal.userId);
+        if (lease) listen = { lease, sample: signal => discovery.sample(reverify, token, request.log, filter, signal) };
       }
-      return reply.code(503).send({ error: "upstream_unavailable", event_id: requestId });
+      const protocol = (modern: boolean) => createGatewayProtocolServer(modern && canListen, catalog);
+      const catalogRequest = catalogMethods.has(method) && (method.startsWith("resources/")
+        ? catalog.resources.length > 0 : catalog.prompts.length > 0);
+      if (!catalogRequest && method !== "tools/list" && method !== "tools/call") {
+        return await serveMcpRequest(request, reply, signal, protocol, listen);
+      }
+      const catalogSources = catalogRequest
+        ? discovery.catalogSources(method, method === "resources/read" ? body?.params?.uri : body?.params?.name)
+        : undefined;
+      const view = await options.requestToolRegistryBuilder.build(principal, request.log, token,
+        access ? { access, grants, requestedTool } : undefined,
+        { signal, catalogSources, list: method === "tools/list" }).catch(error => {
+          if (!managed && !signal.aborted) throw error;
+          return undefined;
+        });
+      if (signal.aborted) return await view?.close();
+      if (!view || (requestedTool && !view.registry.getRouteMap().has(requestedTool))) {
+        await view?.close();
+        if (managed && requestedTool) {
+          options.auditLogger!.log({ requestId, userId: principal.userId, toolName: requestedTool,
+            status: "ERROR", statusCode: 503, durationMs: 0,
+            enterprise: { organization: managed.organization, revision: managed.revision, reason: "upstream_unavailable" } });
+        }
+        return reply.code(503).send({ error: "upstream_unavailable", event_id: requestId });
+      }
+      await withRegistry(view, signal, request, async () => {
+        const requestContext = {
+          requestId, userId: principal.userId, apiKeyId: principal.apiKeyId,
+          ...(managed && { enterprise: { organization: managed.organization, revision: managed.revision } }),
+          ipAddress: request.ip, userAgent: managed ? undefined : request.headers["user-agent"],
+        };
+        if (catalogRequest) {
+          const service = new CatalogService(view.registry, catalog,
+            new ToolInvocationContext({ requestContext, auditLogger: options.auditLogger }), async grant => {
+              const latest = await reverify();
+              currentGrants(options.config, latest).assertAllowed(grant);
+            });
+          return await serveMcpRequest(request, reply, signal, modern => {
+            const server = protocol(modern);
+            registerCatalogHandlers(server, service, signal);
+            return server;
+          });
+        }
+        const accessPolicy = discovery.policy(view.activeCustomPrefixes);
+        await serveMcpRequest(request, reply, signal, () => createGatewayServer(
+          view.registry, accessPolicy, undefined, options.auditLogger, requestContext,
+          options.jevGuardrail, options.jevVirtualRouter, contracts,
+          { delimiter, signal, ...(managed ? { managed } : {}) },
+        ));
+      });
+    } finally {
+      lifetime.dispose();
+      await listen?.lease.release();
     }
-    // Schema registration can throw before a transport exists. Bind the
-    // request-owned connections to the response as soon as we acquire them.
-    const closeRegistry = () => requestToolRegistry.close().catch(() => {
-      request.log.warn("Failed to close MCP request registry");
-    });
-    if (reply.raw.destroyed) return closeRegistry();
-    reply.raw.once("close", closeRegistry);
-
-    const virtualTools = options.jevVirtualRouter ? ["gateway.smart_dispatch"] : [];
-    const accessPolicy = new ToolAccessPolicy({
-      globalConfig: {
-        default: "deny",
-        allow: [
-          ...options.config.toolPolicy.allow,
-          ...virtualTools,
-          ...requestToolRegistry.activeCustomPrefixes.map((prefix) => `${prefix}.*`),
-        ],
-        deny: options.config.toolPolicy.deny,
-      },
-      principal,
-      restriction: access?.allows,
-    });
-    const requestContext = {
-      requestId,
-      ...(managed ? { enterprise: { organization: managed.organization, revision: managed.revision } } : {}),
-      userId: principal.userId,
-      ...(principal.apiKeyId ? { apiKeyId: principal.apiKeyId } : {}),
-      ipAddress: request.ip,
-      userAgent: managed ? undefined : request.headers["user-agent"],
-    };
-
-    await serveMcpRequest(request, reply, () => createGatewayServer(
-      requestToolRegistry.registry,
-      accessPolicy,
-      undefined,
-      options.auditLogger,
-      requestContext,
-      options.jevGuardrail,
-      options.jevVirtualRouter,
-      options.config.upstreams.filter(upstream => upstream.enabled && upstream.payloadContract === "agent-tools-cli-v1")
-        .map(upstream => ({ upstreamId: upstream.id, toolPrefix: upstream.toolPrefix })),
-      { delimiter, ...(managed ? { managed } : {}) },
-    ));
   });
 
   for (const method of ["GET", "DELETE"] as const) {
