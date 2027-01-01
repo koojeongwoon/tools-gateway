@@ -18,7 +18,7 @@ export interface RequestToolRegistry {
   close(): Promise<void>;
 }
 
-interface CustomMcpUpstream {
+export interface CustomMcpUpstream {
   id: string;
   toolPrefix: string;
   endpointUrl: string;
@@ -26,16 +26,16 @@ interface CustomMcpUpstream {
   isEnabled: boolean;
 }
 
-interface CustomUpstreamSource {
-  list(userId: string): Promise<readonly CustomMcpUpstream[]>;
-  getDecryptedAuthValue(userId: string, prefix: string): Promise<{
+export interface CustomUpstreamSource {
+  list(userId: string, ids?: readonly string[]): Promise<readonly CustomMcpUpstream[]>;
+  getDecryptedAuthValue(userId: string, prefix: string, id: string): Promise<{
     authType: string;
     authHeaderName: string;
     authValue?: string;
   } | undefined>;
 }
 
-interface DelegationClient {
+export interface DelegationClient {
   exchange(token: string, target: Extract<UpstreamConfig["auth"], { mode: "gateway-delegation" }>,
     signal?: AbortSignal): Promise<string>;
 }
@@ -73,6 +73,7 @@ export class RequestToolRegistryBuilder {
     private readonly endpointValidator: EndpointValidator = validateSafeEndpointUrl,
     private readonly delegatedUpstreams: readonly UpstreamConfig[] = [],
     private readonly delegationClient?: DelegationClient,
+    private readonly configured: readonly UpstreamConfig[] = delegatedUpstreams,
   ) {}
 
   async build(
@@ -99,10 +100,16 @@ export class RequestToolRegistryBuilder {
       throw new Error("Gateway delegation is not configured for this authenticated request");
     }
 
-    const customUpstreams = this.customUpstreams && !options.catalogSources && !restrictions?.access.organization
-      ? await this.customUpstreams.list(principal.userId)
-      : [];
-    const enabled = customUpstreams.filter((upstream) => upstream.isEnabled && (!restrictions || restrictions.access.allowCustom(upstream.toolPrefix)));
+    const personalIds = options.catalogSources && [...options.catalogSources].filter(id => !this.configured.some(s => s.id === id));
+    let customUpstreams: readonly CustomMcpUpstream[] = [];
+    if (this.customUpstreams && !restrictions?.access.organization) {
+      if (!personalIds) customUpstreams = await this.customUpstreams.list(principal.userId);
+      else if (personalIds.length) customUpstreams = await this.customUpstreams.list(principal.userId, personalIds);
+    }
+    const enabled = customUpstreams.filter(upstream => upstream.isEnabled && upstream.toolPrefix !== "gateway"
+      && !this.configured.some(s => s.id === upstream.id || s.toolPrefix === upstream.toolPrefix)
+      && (!options.catalogSources || options.catalogSources.has(upstream.id))
+      && (!restrictions || restrictions.access.allowCustom(upstream.toolPrefix)));
     if (delegated.length === 0 && enabled.length === 0) {
       return sharedRegistry(this.baseRegistry);
     }
@@ -154,24 +161,15 @@ export class RequestToolRegistryBuilder {
       // Validate again at connection time. Registration-time DNS results can
       // become stale before a user invokes their custom upstream.
       await this.endpointValidator(upstream.endpointUrl);
-      const auth = await this.customUpstreams!.getDecryptedAuthValue(scope.principal.userId, upstream.toolPrefix);
+      const auth = await this.customUpstreams!.getDecryptedAuthValue(scope.principal.userId, upstream.toolPrefix, upstream.id);
       scope.signal?.throwIfAborted();
       connection = await this.connectionFactory(
-        {
-          id: upstream.id,
-          toolPrefix: upstream.toolPrefix,
-          networkScope: "external",
-          endpoint: upstream.endpointUrl,
-          transport: "streamable-http",
-          enabled: true,
-          timeoutMs: 30000,
-          auth: { mode: "provider-credential" },
-          headers: {},
-        },
+        customConfig(upstream),
         authorizationHeaders(auth),
         { ...scope, updatedAt: upstream.updatedAt },
       );
-      await registry.addRoute(connection, { signal: scope.signal, refresh: scope.refresh });
+      if (scope.catalogSources) registry.addCatalog(connection);
+      else await registry.addRoute(connection, { signal: scope.signal, refresh: scope.refresh });
       return connection;
     } catch {
       try { await connection?.close(); }
@@ -189,7 +187,14 @@ async function closeConnections(connections: UpstreamConnection[]) {
   if (failure) throw failure.reason;
 }
 
-function authorizationHeaders(auth: Awaited<ReturnType<CustomUpstreamSource["getDecryptedAuthValue"]>>): Record<string, string> {
+export function customConfig(upstream: CustomMcpUpstream): UpstreamConfig {
+  return {
+    id: upstream.id, toolPrefix: upstream.toolPrefix, networkScope: "external", endpoint: upstream.endpointUrl,
+    transport: "streamable-http", enabled: true, timeoutMs: 30000, auth: { mode: "provider-credential" }, headers: {},
+  };
+}
+
+export function authorizationHeaders(auth: Awaited<ReturnType<CustomUpstreamSource["getDecryptedAuthValue"]>>): Record<string, string> {
   if (!auth?.authValue) return {};
   return {
     [auth.authHeaderName]: auth.authType === "bearer" && !auth.authValue.startsWith("Bearer ")

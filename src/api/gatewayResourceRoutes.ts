@@ -83,6 +83,9 @@ export function registerGatewayResourceRoutes(
     if (!parsed.success) {
       return reply.code(400).send({ error: "Invalid MCP upstream request", details: parsed.error.issues });
     }
+    if (parsed.data.toolPrefix === "gateway" || config?.upstreams.some(s => s.toolPrefix === parsed.data.toolPrefix)) {
+      return reply.code(409).send({ error: "Reserved MCP prefix" });
+    }
     try {
       return reply.code(201).send(await upstreams.create(userId, parsed.data));
     } catch (error) {

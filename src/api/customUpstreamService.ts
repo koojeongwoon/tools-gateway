@@ -89,7 +89,7 @@ export class CustomUpstreamService {
     return created;
   }
 
-  async list(userId: string): Promise<CustomMcpUpstream[]> {
+  async list(userId: string, ids?: readonly string[]): Promise<CustomMcpUpstream[]> {
     const result = await this.pool.query<CustomMcpUpstream>(
       `SELECT id, user_id as "userId", tool_prefix as "toolPrefix",
               endpoint_url as "endpointUrl", transport, auth_type as "authType",
@@ -97,9 +97,9 @@ export class CustomUpstreamService {
               auth_header_name as "authHeaderName", is_enabled as "isEnabled",
               description, created_at as "createdAt", updated_at as "updatedAt"
          FROM user_mcp_upstreams
-        WHERE user_id = $1
+        WHERE user_id = $1 AND ($2::text[] IS NULL OR id = ANY($2::text[]))
         ORDER BY created_at DESC`,
-      [userId],
+      [userId, ids ?? null],
     );
     return result.rows;
   }
@@ -112,7 +112,7 @@ export class CustomUpstreamService {
     return Boolean(result.rowCount);
   }
 
-  async getDecryptedAuthValue(userId: string, toolPrefix: string): Promise<{
+  async getDecryptedAuthValue(userId: string, toolPrefix: string, id: string): Promise<{
     authType: string;
     authHeaderName: string;
     authValue?: string;
@@ -126,12 +126,12 @@ export class CustomUpstreamService {
     }>(
       `SELECT auth_type, auth_header_name, encrypted_auth_value, encryption_iv, encryption_tag
          FROM user_mcp_upstreams
-        WHERE user_id = $1 AND tool_prefix = $2 AND is_enabled = TRUE`,
-      [userId, toolPrefix],
+        WHERE user_id = $1 AND tool_prefix = $2 AND id = $3 AND is_enabled = TRUE`,
+      [userId, toolPrefix, id],
     );
 
     const row = result.rows[0];
-    if (!row) return undefined;
+    if (!row) throw new Error("Custom upstream unavailable");
 
     if (row.auth_type === "none" || !row.encrypted_auth_value || !row.encryption_iv || !row.encryption_tag) {
       return { authType: row.auth_type, authHeaderName: row.auth_header_name };

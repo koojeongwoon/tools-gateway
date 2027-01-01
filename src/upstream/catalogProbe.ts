@@ -1,0 +1,63 @@
+import type { CatalogActor, CatalogProbe, Scan, ScanStatus } from "../application/catalogManagement.js";
+import { authorizationHeaders, type CustomUpstreamSource, type DelegationClient } from "../application/requestToolRegistryBuilder.js";
+import type { CatalogServer } from "../domain/catalogPublication.js";
+import { validateSafeEndpointUrl } from "../policy/urlValidator.js";
+import { CatalogLimit } from "./catalogLimits.js";
+import { RemoteMcpConnection } from "./remoteMcpConnection.js";
+
+function failure(error: unknown): ScanStatus {
+  return error instanceof CatalogLimit ? "limit" : "unavailable";
+}
+
+/** A fresh handshake observes capability changes without mutating the shared tool registry. */
+export class RemoteCatalogProbe implements CatalogProbe {
+  constructor(
+    private readonly custom: Pick<CustomUpstreamSource, "getDecryptedAuthValue">,
+    private readonly delegation: DelegationClient | undefined,
+    private readonly validate = validateSafeEndpointUrl,
+  ) {}
+
+  async scan({ upstream, personal }: CatalogServer, actor: CatalogActor, signal: AbortSignal): Promise<Scan> {
+    const scan: Scan = { resource: "unsupported", prompt: "unsupported", entries: [] };
+    let connection: RemoteMcpConnection | undefined;
+    try {
+      signal.throwIfAborted();
+      let headers: Record<string, string> = {};
+      if (personal) {
+        await this.validate(upstream.endpoint);
+        signal.throwIfAborted();
+        const credentials = await this.custom.getDecryptedAuthValue(actor.userId, upstream.toolPrefix, upstream.id);
+        if (!credentials) throw new Error("Unknown personal source");
+        headers = authorizationHeaders(credentials);
+      } else if (upstream.auth.mode === "gateway-delegation") {
+        if (!actor.token || !this.delegation) return { ...scan, resource: "login", prompt: "login" };
+        const token = await this.delegation.exchange(actor.token, upstream.auth, signal);
+        headers.Authorization = "Bearer " + token;
+      }
+      connection = await RemoteMcpConnection.connect(upstream, headers, undefined, signal, true);
+      if (connection.capabilities.resource) {
+        try {
+          const resources = await connection.listResources({ signal });
+          for (const item of resources) scan.entries.push({
+            kind: "resource", name: item.name, target: item.uri, description: item.description,
+          });
+          scan.resource = "ok";
+        } catch (error) { scan.resource = failure(error); }
+      }
+      if (connection.capabilities.prompt) {
+        try {
+          const prompts = await connection.listPrompts({ signal });
+          for (const item of prompts) scan.entries.push({
+            kind: "prompt", name: item.name, target: item.name, description: item.description,
+          });
+          scan.prompt = "ok";
+        } catch (error) { scan.prompt = failure(error); }
+      }
+      return scan;
+    } catch (error) {
+      return { entries: [], resource: failure(error), prompt: failure(error) };
+    } finally {
+      await connection?.close().catch(() => {});
+    }
+  }
+}

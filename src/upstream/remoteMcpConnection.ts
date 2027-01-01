@@ -3,6 +3,7 @@ import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/
 import { resolveUpstreamHeaders, type UpstreamConfig } from "../config/upstreamConfig.js";
 import type { CatalogSource, Exchange, ListOptions, UpstreamConnection } from "../domain/upstreamConnection.js";
 import { AttachmentTransport, upstreamFetch } from "./streamingFetch.js";
+import { boundResponse, catalogPages } from "./catalogLimits.js";
 import type { DiscoverySession } from "./discoveryCache.js";
 
 export class RemoteMcpConnection implements UpstreamConnection, CatalogSource {
@@ -19,6 +20,7 @@ export class RemoteMcpConnection implements UpstreamConnection, CatalogSource {
     config: UpstreamConfig,
     customHeaders?: Record<string, string>,
     private readonly session?: DiscoverySession,
+    discoveryOnly = false,
   ) {
     this.id = config.id;
     this.toolPrefix = config.toolPrefix;
@@ -35,7 +37,11 @@ export class RemoteMcpConnection implements UpstreamConnection, CatalogSource {
     const requestInit: RequestInit = { headers, redirect: "error" };
     this.transport = config.payloadContract === "agent-tools-cli-v1"
       ? new AttachmentTransport(endpoint, requestInit)
-      : new StreamableHTTPClientTransport(endpoint, { requestInit, fetch: upstreamFetch });
+      : new StreamableHTTPClientTransport(endpoint, {
+          requestInit,
+          // The short-lived scanner needs only metadata, including on a legacy GET event stream.
+          fetch: discoveryOnly ? (input, init) => fetch(input, init).then(response => boundResponse(response)) : upstreamFetch,
+        });
   }
 
   static async connect(
@@ -43,9 +49,10 @@ export class RemoteMcpConnection implements UpstreamConnection, CatalogSource {
     headers?: Record<string, string>,
     session?: DiscoverySession,
     signal?: AbortSignal,
+    discoveryOnly = false,
   ): Promise<RemoteMcpConnection> {
     signal?.throwIfAborted();
-    const connection = new RemoteMcpConnection(config, headers, session);
+    const connection = new RemoteMcpConnection(config, headers, session, discoveryOnly);
     const prior = session?.prior();
     const abortProbe = () => { void connection.transport.close().catch(() => {}); };
     signal?.addEventListener("abort", abortProbe, { once: true });
@@ -94,14 +101,23 @@ export class RemoteMcpConnection implements UpstreamConnection, CatalogSource {
     return this.request(() => this.client.callTool({ name, arguments: args }, this.options(exchange)));
   }
 
+  get capabilities() {
+    const caps = this.client.getServerCapabilities();
+    return { resource: !!caps?.resources, prompt: !!caps?.prompts };
+  }
+
   async listResources(ctx: Exchange) {
-    const result = await this.request(() => this.client.listResources(undefined, { ...this.options(ctx), cacheMode: "bypass" }));
-    return result.resources;
+    return this.request(() => catalogPages(async params => {
+      const result = await this.client.request({ method: "resources/list", params }, this.options(ctx));
+      return { items: result.resources, nextCursor: result.nextCursor };
+    }));
   }
 
   async listPrompts(ctx: Exchange) {
-    const result = await this.request(() => this.client.listPrompts(undefined, { ...this.options(ctx), cacheMode: "bypass" }));
-    return result.prompts;
+    return this.request(() => catalogPages(async params => {
+      const result = await this.client.request({ method: "prompts/list", params }, this.options(ctx));
+      return { items: result.prompts, nextCursor: result.nextCursor };
+    }));
   }
 
   readResource(uri: string, ctx: Exchange) {

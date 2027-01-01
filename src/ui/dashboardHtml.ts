@@ -104,9 +104,20 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
         <p style="font-size: 0.8rem; color: #8b949e; margin-bottom: 0.8rem;">
           개인 Notion, 사내 사설 MCP 등을 등록하면 게이트웨이가 토큰을 안전하게 암호화(AES-256-GCM) 보관하고 통합 프록시합니다.
         </p>
+        <p id="registered-catalog" role="status" hidden style="font-size:.85rem;margin:.8rem 0">
+          등록했습니다. <a style="color:var(--accent)" id="registered-catalog-link" href="/catalog">새 서버의 리소스와 프롬프트 탐색하기 →</a>
+        </p>
         <div id="upstreams-list" style="margin-top: 1rem;">
           <p style="color: #8b949e; font-size: 0.85rem;">등록된 커스텀 MCP 서버가 없습니다.</p>
         </div>
+      </section>
+
+      <section class="card" id="catalog-panel" hidden>
+        <h2>MCP 리소스와 프롬프트</h2>
+        <p style="font-size:.85rem;color:#9caec3;margin-bottom:.8rem">
+          연결된 서버의 Resources와 Prompts를 자동으로 탐색하고, MCP 클라이언트에 공개할 항목을 선택합니다.
+        </p>
+        <a style="color:var(--accent)" href="/catalog">MCP 공개 설정 열기 →</a>
       </section>
 
       <!-- Permissions / Available Tools -->
@@ -204,6 +215,11 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
 
   <script>
     let currentUser = null;
+    function escapeHtml(value) {
+      const span = document.createElement('span');
+      span.textContent = String(value);
+      return span.innerHTML.replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+    }
 
     async function init() {
       try {
@@ -303,7 +319,7 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
       const authArea = document.getElementById('auth-area');
       authArea.innerHTML = \`
         <div class="user-pill">
-          <span>👤 <strong>\${user.name || user.email}</strong></span>
+          <span>👤 <strong>\${escapeHtml(user.name || user.email)}</strong></span>
           <button class="btn btn-outline" style="padding: 0.2rem 0.5rem; font-size: 0.75rem;" onclick="logout()">로그아웃</button>
         </div>
       \`;
@@ -328,8 +344,8 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
         listDiv.innerHTML = keys.map(k => \`
           <div class="list-item">
             <div class="list-info">
-              <h4>\${k.name} <span class="code-badge">\${k.key_prefix}...</span></h4>
-              <p>생성일: \${new Date(k.created_at).toLocaleDateString()} | 스코프: \${k.allowed_scopes.join(', ')}</p>
+              <h4>\${escapeHtml(k.name)} <span class="code-badge">\${escapeHtml(k.key_prefix)}...</span></h4>
+              <p>생성일: \${new Date(k.created_at).toLocaleDateString()} | 스코프: \${escapeHtml(k.allowed_scopes.join(', '))}</p>
             </div>
             <button class="btn btn-danger" onclick="revokeKey('\${k.id}')">삭제</button>
           </div>
@@ -352,8 +368,8 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
         listDiv.innerHTML = upstreams.map(u => \`
           <div class="list-item">
             <div class="list-info">
-              <h4>⚡ prefix: <span class="code-badge">\${u.toolPrefix}.*</span> \${u.description ? ' - ' + u.description : ''}</h4>
-              <p>엔드포인트: \${u.endpointUrl} | 모드: \${u.authMode} | 인증: \${u.authType} | 등록일: \${new Date(u.createdAt).toLocaleDateString()}</p>
+              <h4>⚡ prefix: <span class="code-badge">\${escapeHtml(u.toolPrefix)}.*</span> \${escapeHtml(u.description ? ' - ' + u.description : '')}</h4>
+              <p>엔드포인트: \${escapeHtml(u.endpointUrl)} | 모드: \${escapeHtml(u.authMode)} | 인증: \${escapeHtml(u.authType)} | 등록일: \${new Date(u.createdAt).toLocaleDateString()}</p>
             </div>
             <button class="btn btn-danger" onclick="deleteUpstream('\${u.id}')">삭제</button>
           </div>
@@ -370,6 +386,7 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
         if (!res.ok) return;
         const data = await res.json();
         document.getElementById('enterprise').hidden = !(data.enterprise || data.managed);
+        document.getElementById('catalog-panel').hidden = !!data.managed;
         if (data.managed) {
           document.getElementById('create-key').hidden = true;
           document.getElementById('create-upstream').hidden = true;
@@ -379,12 +396,12 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
         let html = '';
         if (data.tools && data.tools.length > 0) {
           html += '<div style="margin-bottom: 0.8rem;"><strong>허용된 공용 MCP 도구:</strong><br>';
-          html += data.tools.map(t => \`<span class="tag">⚡ \${t}</span>\`).join('');
+          html += data.tools.map(t => \`<span class="tag">⚡ \${escapeHtml(t)}</span>\`).join('');
           html += '</div>';
         }
         if (data.services && data.services.length > 0) {
           html += '<div><strong>서비스 권한:</strong><br>';
-          html += data.services.map(s => \`<span class="tag">\${s.service_name} (\${s.allowed_actions.join(', ')})</span>\`).join('');
+          html += data.services.map(s => \`<span class="tag">\${escapeHtml(s.service_name)} (\${escapeHtml(s.allowed_actions.join(', '))})</span>\`).join('');
           html += '</div>';
         }
         permsDiv.innerHTML = html || '<p style="color: #8b949e; font-size: 0.85rem;">기본 공용 도구 사용 가능</p>';
@@ -416,8 +433,8 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
         }
         patternsDiv.innerHTML = tools.map(pattern => \`
           <label style="display: flex; align-items: center; gap: 0.5rem; cursor: pointer;">
-            <input type="checkbox" name="key-tool-pattern" value="\${pattern}" checked>
-            <code>\${pattern}</code>
+            <input type="checkbox" name="key-tool-pattern" value="\${escapeHtml(pattern)}" checked>
+            <code>\${escapeHtml(pattern)}</code>
           </label>
         \`).join('');
         submitButton.disabled = false;
@@ -512,6 +529,9 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
           }),
         });
         if (res.ok) {
+          const created = await res.json();
+          document.getElementById('registered-catalog-link').href = '/catalog#' + encodeURIComponent(created.id);
+          document.getElementById('registered-catalog').hidden = false;
           closeUpstreamModal();
         } else {
           const err = await res.json();
@@ -525,6 +545,7 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
     async function deleteUpstream(id) {
       if (!confirm('정말 이 커스텀 MCP 서버를 삭제하시겠습니까?')) return;
       try {
+        document.getElementById('registered-catalog').hidden = true;
         const res = await fetch(\`/api/v1/upstreams/\${id}\`, { method: 'DELETE' });
         if (res.ok) {
           loadUpstreams();

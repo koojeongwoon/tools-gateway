@@ -32,9 +32,12 @@ describe.skipIf(!url)("enterprise context in PostgreSQL", () => {
       await pool.query(`INSERT INTO user_mcp_upstreams (id, user_id, tool_prefix, endpoint_url, auth_type)
         VALUES ('private', $1, 'wiki', 'https://private.invalid', 'none')`, [id]);
       expect((await verifier.verify(token))?.toolPatterns).toEqual(["wiki.*"]);
+      const reserved = new McpOAuthVerifier(pool, config, async () => publicKey, ["wiki"]);
+      expect((await reserved.verify(token))?.toolPatterns).toEqual([]);
       expect((await verifier.verify(token, new Set([id])))?.toolPatterns).toEqual([]);
       await pool.query("INSERT INTO user_tool_permissions(id,user_id,tool_pattern) VALUES ('p',$1,'wiki.search')", [id]);
       expect((await verifier.verify(token, new Set([id])))?.toolPatterns).toEqual(["wiki.search"]);
+      expect((await reserved.verify(token))?.toolPatterns).toEqual(["wiki.search"]);
       await pool.query("UPDATE iam_user_service_access_states SET service_access_status='WITHDRAWN'");
       expect(await verifier.verify(token, new Set([id]))).toBeUndefined();
     } finally {

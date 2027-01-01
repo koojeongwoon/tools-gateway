@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { currentGrants } from "../domain/enterpriseAccess.js";
+import type { CatalogReader } from "../application/catalogManagement.js";
 import { CatalogService } from "../application/catalogService.js";
 import { CatalogSubscriptions, type ChangeFilter } from "../application/catalogSubscriptions.js";
 import { ToolInvocationContext } from "../domain/toolInvocationContext.js";
@@ -22,6 +23,7 @@ import type { JevVirtualRouter } from "../jev/jevVirtualRouter.js";
 export interface McpRoutesOptions {
   config: GatewayConfig;
   subscriptions?: CatalogSubscriptions;
+  catalogReader?: CatalogReader;
   oauthConfig: McpOAuthConfig;
   oauthVerifier: Pick<McpOAuthVerifier, "verify">;
   requestToolRegistryBuilder: Pick<RequestToolRegistryBuilder, "build">;
@@ -96,10 +98,18 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
     }
 
     const delimiter = resolveMcpNamingDelimiter(request);
-    const discovery = new GatewayDiscovery({
+    const body = request.body as {
+      method?: unknown; id?: unknown; jsonrpc?: unknown;
+      params?: { name?: unknown; uri?: unknown; requestId?: unknown; notifications?: ChangeFilter };
+    } | undefined;
+    const method = typeof body?.method === "string" ? body.method : "";
+    const needsCatalog = catalogMethods.has(method) || method === "server/discover" ||
+      method === "initialize" || method === "subscriptions/listen";
+    const discovery = await GatewayDiscovery.forRequest({
       config: options.config, requestToolRegistryBuilder: options.requestToolRegistryBuilder,
-      smartDispatch: !!options.jevVirtualRouter,
-    }, principal, delimiter);
+      smartDispatch: !!options.jevVirtualRouter, catalogReader: options.catalogReader,
+    }, principal, delimiter, needsCatalog).catch(() => undefined);
+    if (!discovery) return reply.code(503).send({ error: "catalog_unavailable" });
     const { access, grants, catalog, canListen } = discovery;
     const requestId = access?.organization ? randomUUID() : request.id;
     const reverify = async () => {
@@ -117,10 +127,6 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
         }
       },
     } : undefined;
-    const body = request.body as {
-      method?: unknown; id?: unknown; jsonrpc?: unknown;
-      params?: { name?: unknown; uri?: unknown; requestId?: unknown; notifications?: ChangeFilter };
-    } | undefined;
     let requestedTool: string | undefined;
     if (managed && access) {
       reply.raw.setHeader("X-Gateway-Event-Id", requestId);
@@ -137,7 +143,6 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
       }
     }
     if (reply.raw.destroyed) return;
-    const method = typeof body?.method === "string" ? body.method : "";
     const legacy = !request.headers["mcp-method"] && !request.headers["mcp-protocol-version"]?.toString().startsWith("2026-");
     if (method === "notifications/cancelled" && legacy && body?.jsonrpc === "2.0"
         && body.id === undefined && isId(body.params?.requestId)) {
@@ -188,10 +193,8 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
         };
         if (catalogRequest) {
           const service = new CatalogService(view.registry, catalog,
-            new ToolInvocationContext({ requestContext, auditLogger: options.auditLogger }), async grant => {
-              const latest = await reverify();
-              currentGrants(options.config, latest).assertAllowed(grant);
-            });
+            new ToolInvocationContext({ requestContext, auditLogger: options.auditLogger }),
+            async binding => discovery.recheck(await reverify(), binding));
           return await serveMcpRequest(request, reply, signal, modern => {
             const server = protocol(modern);
             registerCatalogHandlers(server, service, signal);
