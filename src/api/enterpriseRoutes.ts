@@ -1,3 +1,4 @@
+import { sessionCookie } from "./sessionCookie.js";
 import type { FastifyInstance } from "fastify";
 import type { Pool } from "pg";
 import { ENTERPRISE_HTML } from "../ui/enterpriseHtml.js";
@@ -12,12 +13,6 @@ const query = z.object({
   organization: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/).optional(),
   event: z.uuid().optional(),
 }).strict();
-
-function sessionCookie(header: string | undefined) {
-  const cookies = header?.split(";").map(s => s.trim()).filter(s => s.startsWith("tg_session=")) ?? [];
-  try { return cookies.length === 1 ? decodeURIComponent(cookies[0]!.slice(11)) : ""; }
-  catch { return ""; }
-}
 
 export class EnterpriseReader {
   constructor(private readonly pool: Pool) {}

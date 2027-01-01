@@ -54,6 +54,7 @@ export class McpOAuthVerifier {
     private readonly pool: Pool,
     private readonly config: McpOAuthConfig,
     jwks: JWTVerifyGetKey = createRemoteJWKSet(new URL(config.jwksUri)),
+    private readonly reservedPrefixes: readonly string[] = [],
   ) {
     this.jwks = jwks;
   }
@@ -124,11 +125,12 @@ export class McpOAuthVerifier {
            FROM users u
            LEFT JOIN user_tool_permissions p ON p.user_id = u.id
            LEFT JOIN user_mcp_upstreams cu ON cu.user_id = u.id AND cu.is_enabled AND $2::boolean
+             AND NOT (cu.tool_prefix = ANY($3::text[]))
           WHERE u.id = $1
             AND u.is_active
             AND u.lifecycle_status = 'ACTIVE'
           GROUP BY u.id, u.system_role`,
-        [userId, !managedUsers?.has(userId)],
+        [userId, !managedUsers?.has(userId), this.reservedPrefixes],
       );
       const row = result.rows[0];
       if (!row) return undefined;

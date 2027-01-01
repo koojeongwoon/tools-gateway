@@ -366,4 +366,26 @@ CREATE INDEX idx_usage_enterprise_events
   WHERE enterprise_context IS NOT NULL;
 `,
   },
+  {
+    version: 17,
+    name: "mcp_catalog_publications",
+    sql: `
+CREATE TABLE mcp_catalog_publications (
+  tenant_id VARCHAR(100) NOT NULL,
+  source_id TEXT NOT NULL,
+  personal BOOLEAN NOT NULL,
+  custom_id VARCHAR(64) REFERENCES user_mcp_upstreams(id) ON DELETE CASCADE,
+  signature CHAR(64) NOT NULL,
+  revision UUID NOT NULL,
+  selections JSONB NOT NULL CHECK (jsonb_typeof(selections) = 'array'
+    AND jsonb_array_length(selections) <= 256 AND octet_length(selections::text) <= 65536),
+  updated_by VARCHAR(64) REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (tenant_id, personal, source_id),
+  CHECK ((personal AND custom_id IS NOT NULL AND custom_id = source_id)
+      OR (NOT personal AND custom_id IS NULL))
+);
+CREATE INDEX mcp_catalog_custom ON mcp_catalog_publications(custom_id) WHERE personal;
+`,
+  },
 ];

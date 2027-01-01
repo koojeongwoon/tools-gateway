@@ -31,6 +31,10 @@ import { CustomUpstreamService } from "./api/customUpstreamService.js";
 import { EnvelopeCrypto } from "./crypto/envelopeCrypto.js";
 import { AuditLogger } from "./audit/auditLogger.js";
 import { EnterpriseReader, registerEnterpriseRoutes } from "./api/enterpriseRoutes.js";
+import { CatalogManagement } from "./application/catalogManagement.js";
+import { PostgresPublicationStore } from "./database/catalogPublicationStore.js";
+import { RemoteCatalogProbe } from "./upstream/catalogProbe.js";
+import { registerCatalogRoutes } from "./api/catalogRoutes.js";
 import { registerManagementRoutes } from "./api/managementRoutes.js";
 import { registerSecurityPlugins } from "./server/registerSecurityPlugins.js";
 import { loadR2AuditConfig } from "./config/r2.js";
@@ -133,6 +137,7 @@ if (delegatedUpstreams.length > 0
     && (!process.env.TOOLS_GATEWAY_CLIENT_ID || !process.env.TOOLS_GATEWAY_CLIENT_SECRET)) {
   throw new Error("Gateway delegation requires Tools Gateway client credentials");
 }
+const reservedPrefixes = ["gateway", ...config.upstreams.map(s => s.toolPrefix)];
 const discoveryCache = new DiscoveryCache();
 const requestToolRegistryBuilder = new RequestToolRegistryBuilder(
   registry,
@@ -141,7 +146,12 @@ const requestToolRegistryBuilder = new RequestToolRegistryBuilder(
   undefined,
   delegatedUpstreams,
   delegationClient,
+  config.upstreams,
 );
+if (!databasePool || !customUpstreamService) throw new Error("MCP OAuth authentication requires database");
+const catalog = new CatalogManagement(config, lifecycleConfig.tenantId,
+  new PostgresPublicationStore(databasePool, lifecycleConfig.tenantId, config.upstreams.map(s => s.id)),
+  new RemoteCatalogProbe(customUpstreamService, delegationClient));
 const auditLogger = databasePool ? new AuditLogger(databasePool) : undefined;
 const r2AuditConfig = loadR2AuditConfig();
 const r2AuditArchiver = databasePool && r2AuditConfig.enabled
@@ -176,6 +186,10 @@ if (oauthConfig) {
     () => registry.list().map((tool) => tool.publicName),
     config,
   );
+  registerCatalogRoutes(app, {
+    catalog, tenant: oauthConfig.tenantId, origin: new URL(oauthConfig.redirectUri).origin,
+    resolveSession: id => sessionStore.resolve(id), userId: session => apiKeys.ensureLocalUser(session),
+  });
   // Organization reads can use the existing IAM reader without enabling the device report routes.
   const readerConfig = managementConfig ?? (config.enterprisePolicy && process.env.DAEMON_DEVICE_READER_SECRET ? {
     issuer: oauthConfig.issuer, tenant: oauthConfig.tenantId, readerClient: "tools-gateway-device-reader",
@@ -209,10 +223,7 @@ app.get("/readyz", async () => ({
   tools: registry.list().length,
 }));
 
-const mcpOAuthConfig = loadMcpOAuthConfig();
-if (!databasePool) {
-  throw new Error("MCP OAuth authentication requires database");
-}
+const mcpOAuthConfig = lifecycleConfig;
 const jevConfig = loadJevConfig();
 const jevClient = new JevClient(jevConfig);
 const jevGuardrail = jevConfig.guardrailEnabled
@@ -231,7 +242,8 @@ const jevVirtualRouter = jevConfig.routerEnabled
 registerMcpRoutes(app, {
   config,
   oauthConfig: mcpOAuthConfig,
-  oauthVerifier: new McpOAuthVerifier(databasePool, mcpOAuthConfig),
+  oauthVerifier: new McpOAuthVerifier(databasePool, mcpOAuthConfig, undefined, reservedPrefixes),
+  catalogReader: catalog,
   requestToolRegistryBuilder,
   auditLogger,
   jevGuardrail,
