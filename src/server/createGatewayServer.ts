@@ -1,8 +1,11 @@
 import { AGENT_TOOL_COMMANDS, validateAgentToolsArguments, validateAgentToolsResult } from "../policy/agentToolsContract.js";
+import type { Catalog } from "../domain/catalog.js";
+import { exchangeFor } from "./exchange.js";
+import { toolPresentation } from "../domain/toolPresentation.js";
 import { McpServer } from "@modelcontextprotocol/server";
 import { ToolSchemas } from "./toolSchemas.js";
 import type { ToolPolicy } from "../policy/toolPolicy.js";
-import type { ToolRegistry } from "../upstream/toolRegistry.js";
+import type { ToolRegistry } from "../domain/toolRegistry.js";
 import type { ScopeGuard } from "../auth/scopeGuard.js";
 import type { AuditLogger } from "../audit/auditLogger.js";
 import { ToolRouteMap } from "../domain/toolRouteMap.js";
@@ -21,6 +24,7 @@ export type { GatewayRequestContext };
 
 export interface GatewayServerOptions {
   delimiter?: string;
+  signal?: AbortSignal;
   managed?: { revision: number; organization: string; recheck(name: string): Promise<void> };
 }
 
@@ -28,15 +32,18 @@ const argumentSanitizer = new ToolArgumentSanitizer({ strict: true });
 const outboundSecretLeakGuard = new OutboundSecretLeakGuard();
 
 // Discovery and initialization describe the Gateway, never a user's upstreams.
-// The stateless endpoint does not publish tool-list change events.
-export function createGatewayProtocolServer(): McpServer {
+export function createGatewayProtocolServer(listChanged = false, catalog?: Catalog): McpServer {
   return new McpServer(
     {
       name: "tools-gateway",
       version: "0.1.0",
       websiteUrl: "https://tools-gateway.lynply.com/",
     },
-    { capabilities: { tools: { listChanged: false } } },
+    { capabilities: {
+      tools: { listChanged },
+      ...(catalog?.resources.length && { resources: { listChanged, subscribe: false } }),
+      ...(catalog?.prompts.length && { prompts: { listChanged } }),
+    } },
   );
 }
 
@@ -63,17 +70,11 @@ export function createGatewayServer(
 
   // Normalize route map and list
   const tools = registry instanceof ToolRouteMap
-    ? registry.list().map((r) => ({
-        publicName: r.publicName,
-        title: r.schema.title,
-        description: r.schema.description,
-        inputSchema: r.schema.inputSchema,
-        outputSchema: r.schema.outputSchema,
-        annotations: r.schema.annotations,
-      }))
+    ? registry.list().map(r => ({ ...r.schema, publicName: r.publicName }))
     : registry.list();
 
   const allowedTools: Array<(typeof tools)[number]> = [];
+  let registered = 0;
 
   for (const tool of tools) {
     const isAllowed = policy instanceof ToolAccessPolicy
@@ -93,15 +94,15 @@ export function createGatewayServer(
 
     const exposedName = delimiter === "." ? tool.publicName : tool.publicName.replaceAll(".", delimiter);
 
+    registered++;
     server.registerTool(
       exposedName,
       {
-        ...(tool.title ? { title: tool.title } : {}),
-        ...(tool.description ? { description: tool.description } : {}),
+        ...toolPresentation(tool),
         ...schemas.forTool(tool),
-        ...(tool.annotations ? { annotations: tool.annotations } : {}),
       },
-      async (arguments_) => {
+      async (arguments_, ctx) => {
+        const exchange = exchangeFor(ctx, serverOptions?.signal);
         const argsObj = isArgumentsObject(arguments_) ? arguments_ : {};
 
         const apiOperation = command === "api" && typeof argsObj.operation === "string"
@@ -135,11 +136,11 @@ export function createGatewayServer(
           if (managed) {
             await managed.recheck(tool.publicName);
           } else if (jevGuardrail) {
-            await jevGuardrail.validate(tool.publicName, command ? auditArguments : argsObj);
+            await jevGuardrail.validate(tool.publicName, command ? auditArguments : argsObj, undefined, exchange.signal);
           }
 
           try {
-            const rawResult = await registry.call(tool.publicName, argsObj);
+            const rawResult = await registry.call(tool.publicName, argsObj, exchange);
             // AI Guardrail: Sanitize and redact high-entropy keys/PII from tool output
             return command ? validateAgentToolsResult(command, rawResult) : sanitizeToolResult(rawResult);
           } catch (upstreamError: any) {
@@ -181,7 +182,8 @@ export function createGatewayServer(
           ...(metaTool.description !== undefined ? { description: metaTool.description } : {}),
           ...schemas.forTool(metaTool),
         },
-        async (arguments_) => {
+        async (arguments_, ctx) => {
+          const exchange = exchangeFor(ctx, serverOptions?.signal);
           const argsObj = isArgumentsObject(arguments_) ? arguments_ : {};
           const intent = String(argsObj.intent || "");
           const rawParams = isArgumentsObject(argsObj.parameters) ? argsObj.parameters : {};
@@ -190,11 +192,11 @@ export function createGatewayServer(
             argumentSanitizer.validate(rawParams);
 
             if (jevGuardrail) {
-              await jevGuardrail.validate(metaTool.name, { intent, ...rawParams });
+              await jevGuardrail.validate(metaTool.name, { intent, ...rawParams }, undefined, exchange.signal);
             }
 
             // Use Jev to decide target tool
-            const decision = await jevVirtualRouter.route(intent, candidateTools);
+            const decision = await jevVirtualRouter.route(intent, candidateTools, undefined, exchange.signal);
             const targetToolName = exposedToCanonical.get(decision.selectedTool);
             if (!targetToolName) throw new Error("Target tool is not allowed by gateway policy");
 
@@ -210,7 +212,7 @@ export function createGatewayServer(
             outboundSecretLeakGuard.validate(rawParams);
 
             try {
-              const rawResult = await registry.call(targetToolName, rawParams);
+              const rawResult = await registry.call(targetToolName, rawParams, exchange);
               const sanitizedResult = sanitizeToolResult(rawResult);
 
               return {
@@ -235,6 +237,8 @@ export function createGatewayServer(
     }
   }
 
+  // McpServer installs tools/list lazily on the first registration.
+  if (!registered) server.server.setRequestHandler("tools/list", () => ({ tools: [] }));
   return server;
 }
 

@@ -14,9 +14,11 @@ import {
   loadDatabaseConfig,
 } from "./config/database.js";
 import { initializeDatabase } from "./database/initializeDatabase.js";
+import { DiscoveryCache } from "./upstream/discoveryCache.js";
+import { requestConnections } from "./upstream/requestConnections.js";
 import { RemoteMcpConnection } from "./upstream/remoteMcpConnection.js";
 import { ResilientUpstreamConnection } from "./upstream/resilientUpstreamConnection.js";
-import { ToolRegistry } from "./upstream/toolRegistry.js";
+import { ToolRegistry } from "./domain/toolRegistry.js";
 import { RequestToolRegistryBuilder } from "./application/requestToolRegistryBuilder.js";
 import { createRedisClient } from "./config/redis.js";
 import { KeyVerifier } from "./auth/keyVerifier.js";
@@ -131,10 +133,11 @@ if (delegatedUpstreams.length > 0
     && (!process.env.TOOLS_GATEWAY_CLIENT_ID || !process.env.TOOLS_GATEWAY_CLIENT_SECRET)) {
   throw new Error("Gateway delegation requires Tools Gateway client credentials");
 }
+const discoveryCache = new DiscoveryCache();
 const requestToolRegistryBuilder = new RequestToolRegistryBuilder(
   registry,
   customUpstreamService,
-  undefined,
+  requestConnections(discoveryCache),
   undefined,
   delegatedUpstreams,
   delegationClient,
@@ -237,6 +240,7 @@ registerMcpRoutes(app, {
 
 const shutdown = async () => {
   await app.close();
+  discoveryCache.clear();
   await registry.close();
   userSyncConsumer?.stop();
   userLifecycleConsumer?.stop();

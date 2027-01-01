@@ -68,6 +68,7 @@ export class JevVirtualRouter {
     intent: string,
     candidates: readonly TargetToolCandidate[],
     logger?: RouterLogger,
+    signal?: AbortSignal,
   ): Promise<RouteDecision> {
     const firstCandidate = candidates[0];
     if (!firstCandidate) {
@@ -113,7 +114,7 @@ export class JevVirtualRouter {
             criteria,
           },
         },
-        { timeoutMs: this.timeoutMs },
+        { timeoutMs: this.timeoutMs, ...(signal && { signal }) },
       );
 
       const choiceAnswer = response.answers.selected_tool as JevAnswerChoice | undefined;
@@ -134,6 +135,7 @@ export class JevVirtualRouter {
         confidence,
       };
     } catch (error) {
+      signal?.throwIfAborted();
       logger?.warn(
         {
           intent,

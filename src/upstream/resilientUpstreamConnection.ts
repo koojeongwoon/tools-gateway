@@ -1,11 +1,12 @@
 import type { CallToolResult, Tool } from "@modelcontextprotocol/client";
 import { CircuitBreaker, type CircuitBreakerOptions } from "../resilience/circuitBreaker.js";
-import type { UpstreamConnection } from "./upstreamConnection.js";
+import type { CatalogSource, Exchange, ListOptions, UpstreamConnection } from "../domain/upstreamConnection.js";
 
 export class ResilientUpstreamConnection implements UpstreamConnection {
   readonly id: string;
   readonly toolPrefix: string;
   readonly breaker: CircuitBreaker;
+  readonly catalog?: CatalogSource;
 
   constructor(
     private readonly inner: UpstreamConnection,
@@ -14,17 +15,25 @@ export class ResilientUpstreamConnection implements UpstreamConnection {
     this.id = inner.id;
     this.toolPrefix = inner.toolPrefix;
     this.breaker = new CircuitBreaker(inner.id, breakerOptions);
+    const source = inner.catalog;
+    if (source) this.catalog = {
+      listResources: ctx => this.breaker.execute(() => source.listResources(ctx), ctx.signal),
+      listPrompts: ctx => this.breaker.execute(() => source.listPrompts(ctx), ctx.signal),
+      readResource: (uri, ctx) => this.breaker.execute(() => source.readResource(uri, ctx), ctx.signal),
+      getPrompt: (name, args, ctx) => this.breaker.execute(() => source.getPrompt(name, args, ctx), ctx.signal),
+    };
   }
 
-  async listTools(): Promise<Tool[]> {
-    return this.breaker.execute(() => this.inner.listTools());
+  async listTools(options?: ListOptions): Promise<Tool[]> {
+    return this.breaker.execute(() => this.inner.listTools(options), options?.signal);
   }
 
   async callTool(
     name: string,
     arguments_: Record<string, unknown>,
+    exchange?: Exchange,
   ): Promise<CallToolResult> {
-    return this.breaker.execute(() => this.inner.callTool(name, arguments_));
+    return this.breaker.execute(() => this.inner.callTool(name, arguments_, exchange), exchange?.signal);
   }
 
   async close(): Promise<void> {

@@ -68,7 +68,7 @@ describe("organization MCP restrictions", () => {
       expect(call.json().result.content[0].text).toBe("done");
       expect(f.callTool).toHaveBeenCalledTimes(1);
       expect(f.exchange).toHaveBeenCalledTimes(2);
-      expect(f.exchange).toHaveBeenCalledWith("test-token", expect.objectContaining({ targetOrganizationId: "alpha" }));
+      expect(f.exchange).toHaveBeenCalledWith("test-token", expect.objectContaining({ targetOrganizationId: "alpha" }), expect.any(AbortSignal));
       expect(f.log).toHaveBeenCalledWith(expect.objectContaining({ status: "SUCCESS", requestId: call.headers["x-gateway-event-id"] }));
       expect(JSON.stringify(f.log.mock.calls)).not.toMatch(/PRIVATE|test-token|beta/);
     } finally {
@@ -120,7 +120,7 @@ describe("organization MCP restrictions", () => {
     expect(res.body).toContain("alpha.search");
     expect(res.body).not.toMatch(/beta|alpha\.(read|new|delete)/);
     expect(f.list).not.toHaveBeenCalled();
-    expect(f.exchange).toHaveBeenCalledExactlyOnceWith("test-token", expect.objectContaining({ targetOrganizationId: "alpha" }));
+    expect(f.exchange).toHaveBeenCalledExactlyOnceWith("test-token", expect.objectContaining({ targetOrganizationId: "alpha" }), expect.any(AbortSignal));
     await f.app.close();
   });
   it.each(["alpha.read", "beta.search", "alpha.delete", "alpha.new", "gateway.smart_dispatch", "private.any"])(

@@ -2,6 +2,15 @@ import { readFile } from "node:fs/promises";
 import { parse } from "yaml";
 import { z } from "zod";
 
+const alias = z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/);
+const catalogSchema = z.object({
+  prompts: z.array(alias).max(128).default([]),
+  resources: z.array(z.object({
+    name: alias,
+    uri: z.string().url().max(2048),
+  }).strict()).max(128).default([]),
+}).strict();
+
 const upstreamSchema = z
   .object({
     id: z.string().regex(/^[a-zA-Z0-9_-]+$/),
@@ -10,6 +19,7 @@ const upstreamSchema = z
     endpoint: z.string().url(),
     transport: z.literal("streamable-http"),
     enabled: z.boolean().default(true),
+    catalog: catalogSchema.optional(),
     payloadContract: z.literal("agent-tools-cli-v1").optional(),
     timeoutMs: z.number().int().positive().default(30_000),
     auth: z.discriminatedUnion("mode", [
@@ -101,6 +111,21 @@ const gatewayConfigSchema = z
     enterprisePolicy: enterprisePolicySchema.optional(),
   }).strict()
   .superRefine(({ upstreams, enterprisePolicy }, ctx) => {
+    const promptAliases = new Set<string>();
+    for (const { toolPrefix, catalog, payloadContract } of upstreams) {
+      if (!catalog) continue;
+      const names = [...catalog.resources.map(resource => resource.name)];
+      if (payloadContract || new Set(names).size !== names.length ||
+          new Set(catalog.resources.map(resource => resource.uri)).size !== names.length ||
+          [...catalog.prompts, ...names].some(name => toolPrefix.length + name.length + 10 > 100)) {
+        ctx.addIssue({ code: "custom", message: "invalid catalog bindings" });
+      }
+      for (const prompt of catalog.prompts) {
+        const flat = toolPrefix + "_" + prompt;
+        if (promptAliases.has(flat)) ctx.addIssue({ code: "custom", message: "ambiguous prompt alias" });
+        promptAliases.add(flat);
+      }
+    }
     if (enterprisePolicy) {
       const seen = new Set<string>();
       const unique = (key: string) => {
@@ -113,7 +138,7 @@ const gatewayConfigSchema = z
         for (const entry of org.upstreams) {
           unique("prefix:" + entry.prefix);
           const source = upstreams.find(u => u.toolPrefix === entry.prefix);
-          if (!source?.enabled || source.payloadContract || source.auth.mode !== "gateway-delegation"
+          if (!source?.enabled || source.payloadContract || source.catalog || source.auth.mode !== "gateway-delegation"
             || source.auth.targetOrganizationId !== org.id || source.networkScope !== "cluster"
             || entry.prefix === "gateway") {
             ctx.addIssue({ code: "custom", message: "enterprise upstream requires a dedicated organization delegation" });

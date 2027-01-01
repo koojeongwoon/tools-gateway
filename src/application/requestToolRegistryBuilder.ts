@@ -1,12 +1,8 @@
-import type { CustomMcpUpstream, CustomUpstreamService } from "../api/customUpstreamService.js";
 import type { AuthenticatedPrincipal } from "../auth/scopeGuard.js";
 import type { UpstreamConfig } from "../config/upstreamConfig.js";
-import { ResilientUpstreamConnection } from "../upstream/resilientUpstreamConnection.js";
-import { RemoteMcpConnection } from "../upstream/remoteMcpConnection.js";
-import { ToolRegistry } from "../upstream/toolRegistry.js";
-import type { UpstreamConnection } from "../upstream/upstreamConnection.js";
+import type { ToolRegistry } from "../domain/toolRegistry.js";
+import type { UpstreamConnection } from "../domain/upstreamConnection.js";
 import { validateSafeEndpointUrl } from "../policy/urlValidator.js";
-import type { IamDelegationClient } from "../auth/iamDelegationClient.js";
 
 import type { EnterpriseAccess } from "../domain/enterpriseAccess.js";
 import type { ToolAccessPolicy } from "../domain/toolAccessPolicy.js";
@@ -22,21 +18,48 @@ export interface RequestToolRegistry {
   close(): Promise<void>;
 }
 
-type CustomUpstreamSource = Pick<CustomUpstreamService, "list" | "getDecryptedAuthValue">;
-type ConnectionFactory = (
+interface CustomMcpUpstream {
+  id: string;
+  toolPrefix: string;
+  endpointUrl: string;
+  updatedAt: string;
+  isEnabled: boolean;
+}
+
+interface CustomUpstreamSource {
+  list(userId: string): Promise<readonly CustomMcpUpstream[]>;
+  getDecryptedAuthValue(userId: string, prefix: string): Promise<{
+    authType: string;
+    authHeaderName: string;
+    authValue?: string;
+  } | undefined>;
+}
+
+interface DelegationClient {
+  exchange(token: string, target: Extract<UpstreamConfig["auth"], { mode: "gateway-delegation" }>,
+    signal?: AbortSignal): Promise<string>;
+}
+
+export interface RegistryOptions {
+  signal?: AbortSignal | undefined;
+  refresh?: boolean | undefined;
+  list?: boolean;
+  catalogSources?: ReadonlySet<string> | undefined;
+}
+
+interface ConnectionScope extends RegistryOptions {
+  principal: AuthenticatedPrincipal;
+  subjectToken?: string | undefined;
+  revision?: number | undefined;
+  updatedAt?: string | undefined;
+}
+
+export type ConnectionFactory = (
   config: UpstreamConfig,
   headers: Record<string, string>,
+  scope: ConnectionScope,
 ) => Promise<UpstreamConnection>;
 type EndpointValidator = (endpointUrl: string) => Promise<void>;
-type DelegationClient = Pick<IamDelegationClient, "exchange">;
-
-const defaultConnectionFactory: ConnectionFactory = async (config, headers) => {
-  const connection = await RemoteMcpConnection.connect(config, headers);
-  return new ResilientUpstreamConnection(connection, {
-    failureThreshold: 3,
-    resetTimeoutMs: 15000,
-  });
-};
 
 /**
  * Builds the per-request view of the tool registry. Static routes remain shared;
@@ -45,8 +68,8 @@ const defaultConnectionFactory: ConnectionFactory = async (config, headers) => {
 export class RequestToolRegistryBuilder {
   constructor(
     private readonly baseRegistry: ToolRegistry,
-    private readonly customUpstreams?: CustomUpstreamSource,
-    private readonly connectionFactory: ConnectionFactory = defaultConnectionFactory,
+    private readonly customUpstreams: CustomUpstreamSource | undefined,
+    private readonly connectionFactory: ConnectionFactory,
     private readonly endpointValidator: EndpointValidator = validateSafeEndpointUrl,
     private readonly delegatedUpstreams: readonly UpstreamConfig[] = [],
     private readonly delegationClient?: DelegationClient,
@@ -57,19 +80,26 @@ export class RequestToolRegistryBuilder {
     logger: RequestLogger,
     subjectToken?: string,
     restrictions?: { access: EnterpriseAccess; grants: ToolAccessPolicy; requestedTool?: string | undefined },
+    options: RegistryOptions = {},
   ): Promise<RequestToolRegistry> {
+    options.signal?.throwIfAborted();
+    if (!options.catalogSources && (options.refresh || options.list)) {
+      await this.baseRegistry.refreshIfDue();
+      options.signal?.throwIfAborted();
+    }
     if (!principal) {
       return sharedRegistry(this.baseRegistry);
     }
 
-    const delegated = restrictions ? this.delegatedUpstreams.filter(upstream =>
+    const candidates = this.delegatedUpstreams.filter(source => !options.catalogSources || options.catalogSources.has(source.id));
+    const delegated = restrictions ? candidates.filter(upstream =>
       (!restrictions.requestedTool || restrictions.requestedTool.startsWith(upstream.toolPrefix + "."))
-      && restrictions.access.allowDelegation(upstream, restrictions.grants)) : this.delegatedUpstreams;
+      && restrictions.access.allowDelegation(upstream, restrictions.grants)) : candidates;
     if (delegated.length > 0 && (!subjectToken || !this.delegationClient)) {
       throw new Error("Gateway delegation is not configured for this authenticated request");
     }
 
-    const customUpstreams = this.customUpstreams && !restrictions?.access.organization
+    const customUpstreams = this.customUpstreams && !options.catalogSources && !restrictions?.access.organization
       ? await this.customUpstreams.list(principal.userId)
       : [];
     const enabled = customUpstreams.filter((upstream) => upstream.isEnabled && (!restrictions || restrictions.access.allowCustom(upstream.toolPrefix)));
@@ -81,46 +111,41 @@ export class RequestToolRegistryBuilder {
     const connections: UpstreamConnection[] = [];
     const activeCustomPrefixes: string[] = [];
 
+    const scope = { ...options, principal, subjectToken, revision: restrictions?.access.revision };
+    let closing: Promise<void> | undefined;
+    const close = () => closing ??= closeConnections(connections);
     try {
       for (const upstream of delegated) {
+        options.signal?.throwIfAborted();
         if (upstream.auth.mode !== "gateway-delegation") continue;
-        const accessToken = await this.delegationClient!.exchange(subjectToken!, upstream.auth);
+        const accessToken = await this.delegationClient!.exchange(subjectToken!, upstream.auth, options.signal);
+        options.signal?.throwIfAborted();
         const connection = await this.connectionFactory(upstream, {
           Authorization: `Bearer ${accessToken}`,
-        });
+        }, scope);
         connections.push(connection);
-        await registry.addRoute(connection);
+        if (options.catalogSources) registry.addCatalog(connection);
+        else await registry.addRoute(connection, options);
       }
+      for (const upstream of enabled) {
+        options.signal?.throwIfAborted();
+        const connection = await this.addCustomUpstream(upstream, scope, registry, logger);
+        if (connection) {
+          connections.push(connection);
+          activeCustomPrefixes.push(upstream.toolPrefix);
+        }
+      }
+      options.signal?.throwIfAborted();
+      return { registry, activeCustomPrefixes: Object.freeze(activeCustomPrefixes), close };
     } catch (error) {
-      await Promise.all(connections.map((connection) => connection.close()));
+      await close().catch(() => logger.warn({}, "Could not close upstream connections"));
       throw error;
     }
-
-    for (const upstream of enabled) {
-      const connection = await this.addCustomUpstream(
-        upstream,
-        principal.userId,
-        registry,
-        logger,
-      );
-      if (connection) {
-        connections.push(connection);
-        activeCustomPrefixes.push(upstream.toolPrefix);
-      }
-    }
-
-    return {
-      registry,
-      activeCustomPrefixes: Object.freeze(activeCustomPrefixes),
-      close: async () => {
-        await Promise.all(connections.map((connection) => connection.close()));
-      },
-    };
   }
 
   private async addCustomUpstream(
     upstream: CustomMcpUpstream,
-    userId: string,
+    scope: ConnectionScope,
     registry: ToolRegistry,
     logger: RequestLogger,
   ): Promise<UpstreamConnection | undefined> {
@@ -129,7 +154,8 @@ export class RequestToolRegistryBuilder {
       // Validate again at connection time. Registration-time DNS results can
       // become stale before a user invokes their custom upstream.
       await this.endpointValidator(upstream.endpointUrl);
-      const auth = await this.customUpstreams!.getDecryptedAuthValue(userId, upstream.toolPrefix);
+      const auth = await this.customUpstreams!.getDecryptedAuthValue(scope.principal.userId, upstream.toolPrefix);
+      scope.signal?.throwIfAborted();
       connection = await this.connectionFactory(
         {
           id: upstream.id,
@@ -143,15 +169,24 @@ export class RequestToolRegistryBuilder {
           headers: {},
         },
         authorizationHeaders(auth),
+        { ...scope, updatedAt: upstream.updatedAt },
       );
-      await registry.addRoute(connection);
+      await registry.addRoute(connection, { signal: scope.signal, refresh: scope.refresh });
       return connection;
-    } catch (err) {
-      await connection?.close();
-      logger.error({ err, prefix: upstream.toolPrefix }, "Failed to connect custom upstream");
+    } catch {
+      try { await connection?.close(); }
+      catch { logger.warn({}, "Could not close custom upstream"); }
+      scope.signal?.throwIfAborted();
+      logger.error({ prefix: upstream.toolPrefix }, "Failed to connect custom upstream");
       return undefined;
     }
   }
+}
+
+async function closeConnections(connections: UpstreamConnection[]) {
+  const results = await Promise.allSettled(connections.splice(0).map(async connection => connection.close()));
+  const failure = results.find(result => result.status === "rejected");
+  if (failure) throw failure.reason;
 }
 
 function authorizationHeaders(auth: Awaited<ReturnType<CustomUpstreamSource["getDecryptedAuthValue"]>>): Record<string, string> {
@@ -165,7 +200,7 @@ function authorizationHeaders(auth: Awaited<ReturnType<CustomUpstreamSource["get
 
 function sharedRegistry(registry: ToolRegistry): RequestToolRegistry {
   return {
-    registry,
+    registry: registry.clone(),
     activeCustomPrefixes: [],
     close: async () => undefined,
   };

@@ -27,7 +27,7 @@ Vault -> ESO -> Gateway environment -> upstream Authorization header
 - 사용자 임의 URL 등록은 소유자별 `provider-credential`만 지원하며 IAM 사용자 신원을 외부 URL에 위임하지 않습니다.
 - Gateway는 Vault에 직접 접근하지 않습니다.
 - Gateway Service는 `ClusterIP`를 유지하고 `/mcp`만 인증이 강제된 Traefik Ingress로 공개합니다.
-- 현재 범위는 `tools/list`와 `tools/call`입니다. prompts, resources, sampling, elicitation, tasks는 아직 중개하지 않습니다.
+- 도구 조회와 실행, 취소, 진행률을 중개합니다. 운영자가 허용한 프롬프트와 리소스도 조회할 수 있습니다. [설정과 권한, 구독 및 메모리 한도](docs/mcp-gateway.md)를 참고하세요.
 
 ### MCP 클라이언트 호환성
 
@@ -38,7 +38,7 @@ Vault -> ESO -> Gateway environment -> upstream Authorization header
 | `2026-07-28` | 필요하면 `server/discover`로 지원 버전과 기능 확인 | 각 요청에 버전과 클라이언트 정보를 포함해 `tools/list`, `tools/call` 실행 |
 | `2025-11-25` 및 SDK가 지원하는 이전 버전 | `initialize` 후 `notifications/initialized` 전송 | 협상한 버전으로 기존 Streamable HTTP 사용 |
 
-두 방식 모두 모든 POST에서 Bearer 토큰을 검증합니다. 탐색과 초기화에는 사용자별 업스트림 연결이나 위임 토큰 교환이 필요하지 않습니다. 도구 목록과 실행 권한은 요청별로 확인하며 목록 변경 알림과 장기 구독은 제공하지 않습니다. 신버전 요청은 `Mcp-Method`와 도구 호출의 `Mcp-Name`을 본문에 맞춰 보내야 합니다. 버전 헤더만 바꾸면 SDK가 불일치 오류를 반환할 수 있습니다.
+두 방식 모두 모든 POST에서 Bearer 토큰을 검증합니다. 탐색과 초기화에는 사용자별 업스트림 연결이나 위임 토큰 교환이 필요하지 않습니다. 도구 목록과 실행 권한은 요청별로 확인합니다. 신버전은 `subscriptions/listen`으로 목록 변경 알림을 받을 수 있습니다. 신버전 요청은 `Mcp-Method`와 도구 호출의 `Mcp-Name`을 본문에 맞춰 보내야 합니다. 버전 헤더만 바꾸면 SDK가 불일치 오류를 반환할 수 있습니다.
 
 ## Database
 

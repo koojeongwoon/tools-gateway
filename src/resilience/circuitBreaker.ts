@@ -73,7 +73,8 @@ export class CircuitBreaker {
     }
   }
 
-  async execute<T>(fn: () => Promise<T>): Promise<T> {
+  async execute<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted();
     this.evaluateState();
 
     if (this.state === "OPEN") {
@@ -97,7 +98,9 @@ export class CircuitBreaker {
       this.onSuccess();
       return result;
     } catch (error) {
-      this.onFailure();
+      // A caller leaving is not a failure of the upstream.
+      if (!signal?.aborted) this.onFailure();
+      else if (this.state === "HALF_OPEN") this.halfOpenCalls = Math.max(0, this.halfOpenCalls - 1);
       throw error;
     }
   }

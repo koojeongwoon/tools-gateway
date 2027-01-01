@@ -61,7 +61,7 @@ export class JevClient {
   async decide(
     state: Record<string, unknown>,
     questions: Record<string, JevQuestion>,
-    options?: { timeoutMs?: number; model?: string },
+    options?: { timeoutMs?: number; model?: string; signal?: AbortSignal },
   ): Promise<JevSystemOneResponse> {
     if (!this.config.apiKey) {
       throw new Error("JEV_API_KEY is not configured");
@@ -87,7 +87,7 @@ export class JevClient {
           state,
           questions,
         }),
-        signal: controller.signal,
+        signal: options?.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal,
       });
 
       if (!response.ok) {

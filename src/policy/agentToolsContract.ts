@@ -1,4 +1,5 @@
 /** Operator-configured, owner-bound CLI relay. Never selected by upstream tool annotations. */
+import { base64Size } from "./attachmentEncoding.js";
 import type { CallToolResult } from "@modelcontextprotocol/client";
 import { validateAgentToolsApiArguments, validateAgentToolsApiResult } from "./agentToolsApiContract.js";
 import { OutboundSecretLeakGuard } from "./outboundSecretLeakGuard.js";
@@ -19,22 +20,20 @@ function object(value: unknown): Record<string, unknown> {
 function exactKeys(value: Record<string, unknown>, allowed: string[]): void {
   if (Object.keys(value).some(key => !allowed.includes(key))) throw new Error("Invalid agent-tools fields");
 }
-function files(value: unknown): Record<string, Buffer> {
+function files(value: unknown): Record<string, string> {
   const attachments = object(value ?? {});
   if (Object.keys(attachments).length > 6) throw new Error("Too many agent-tools attachments");
-  const decoded: Record<string, Buffer> = {};
   let total = 0;
   for (const [name, encoded] of Object.entries(attachments)) {
     if (!namePattern.test(name) || typeof encoded !== "string" || encoded.length > Math.ceil(MAX_FILE / 3) * 4) {
       throw new Error("Invalid agent-tools attachment");
     }
-    const data = Buffer.from(encoded, "base64");
-    if (data.toString("base64") !== encoded || data.length > MAX_FILE) throw new Error("Invalid agent-tools encoding");
-    total += data.length;
-    decoded[name] = data;
+    const length = base64Size(encoded);
+    if (length === undefined || length > MAX_FILE) throw new Error("Invalid agent-tools encoding");
+    total += length;
   }
   if (total > 16 * 1024 * 1024) throw new Error("Agent-tools attachments exceed limit");
-  return decoded;
+  return attachments as Record<string, string>;
 }
 
 export function validateAgentToolsArguments(command: string, args: Record<string, unknown>): void {
@@ -50,15 +49,12 @@ export function validateAgentToolsArguments(command: string, args: Record<string
   const consent = command === "auth_workspace" || command === "auth_google_ads";
   if (args.stdin && command !== "auth_google_ads") throw new Error("Unexpected agent-tools stdin");
   if (!consent) secretGuard.validate({ argv: args.argv });
-  const decoded = files(args.files);
-  for (const [name, data] of Object.entries(decoded)) {
+  for (const [name, encoded] of Object.entries(files(args.files))) {
     if (name === "output.png" || name === "state.txt" && !consent) throw new Error("Unexpected attachment");
     // Consent state is an intentional short-lived authorization handoff. File bytes are
     // transported as data, never interpreted as shell commands. Scan UTF-8 text for secrets.
-    if (name !== "state.txt" && !data.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))) {
-      const text = data.toString("utf8");
-      if (Buffer.from(text, "utf8").equals(data)) secretGuard.validate({ document: text });
-    }
+    if (name === "state.txt") continue;
+    secretGuard.validateAttachment(encoded);
   }
 }
 
