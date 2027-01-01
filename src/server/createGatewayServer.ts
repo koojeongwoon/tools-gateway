@@ -28,6 +28,11 @@ import type { JevVirtualRouter } from "../jev/jevVirtualRouter.js";
 export type { GatewayRequestContext };
 
 export interface GatewayServerOptions {
+  clientGate?: {
+    needsApproval(name: string): boolean;
+    approve(name: string, args: Record<string, unknown>): Promise<void>;
+    check(name: string): Promise<void>;
+  } | undefined;
   elicit?: Elicit | undefined;
   tasks?: GatewayTasks | undefined;
   delimiter?: string;
@@ -70,6 +75,7 @@ export function createGatewayServer(
   serverOptions?: GatewayServerOptions,
 ): McpServer {
   const delimiter = serverOptions?.delimiter ?? ".";
+  const clientGate = serverOptions?.clientGate;
   const schemas = new ToolSchemas();
 
   const server = createGatewayProtocolServer(false, undefined, serverOptions?.tasks);
@@ -101,7 +107,8 @@ export function createGatewayServer(
     const command = contract ? tool.publicName.slice(contract.toolPrefix.length + 1) : undefined;
     if (command && !AGENT_TOOL_COMMANDS.has(command)) throw new Error("Unsupported agent-tools data contract tool");
     // The generic smart dispatcher does not handle opaque attachments/consent data.
-    if (!command) allowedTools.push(tool);
+    // Calls that require approval must name the target explicitly.
+    if (!command && !clientGate?.needsApproval(tool.publicName)) allowedTools.push(tool);
 
     const exposedName = delimiter === "." ? tool.publicName : tool.publicName.replaceAll(".", delimiter);
 
@@ -127,7 +134,7 @@ export function createGatewayServer(
         const privateInput = clientInput(ctx);
         const tasks = !command && route?.connection.tasks && serverOptions?.tasks && declaresTasksExtension(ctx)
           ? serverOptions.tasks : undefined;
-        const confidential = !!tasks || privateKnowledgeTool.test(tool.publicName) || privateInput.answers !== undefined
+        const confidential = !!tasks || clientGate?.needsApproval(tool.publicName) || privateKnowledgeTool.test(tool.publicName) || privateInput.answers !== undefined
           || privateInput.state !== undefined || privateInput.modes.form || privateInput.modes.url;
         const logArgs = confidential && !managed && !command ? { argumentCount: Object.keys(argsObj).length } : summary;
         return invocationContext.invoke(tool.publicName, logArgs, async () => {
@@ -150,6 +157,11 @@ export function createGatewayServer(
 
           if (!command) outboundSecretLeakGuard.validate(argsObj);
 
+          // Resumptions consume a single-use, client- and policy-bound input ticket.
+          if (privateInput.state === undefined && clientGate?.needsApproval(tool.publicName)) {
+            await clientGate.approve(tool.publicName, argsObj);
+          }
+
           if (managed) {
             await managed.recheck(tool.publicName);
           } else if (jevGuardrail) {
@@ -161,7 +173,10 @@ export function createGatewayServer(
             const rawResult = await interactive(privateInput, command ? undefined : serverOptions?.elicit, {
               id: route.upstreamId, prefix: route.connection.toolPrefix, name: tool.publicName, method: "tools/call", args: argsObj,
             }, exchange, next => {
-              const dispatch = (options: typeof next) => registry.call(tool.publicName, argsObj, options);
+              const dispatch = async (options: typeof next) => {
+                await clientGate?.check(tool.publicName);
+                return registry.call(tool.publicName, argsObj, options);
+              };
               return tasks ? tasks.relay.start(tasks.actor, route, next, dispatch) : dispatch(next);
             });
             if (isInputRequiredResult(rawResult) || (tasks && rawResult.resultType === "task")) return rawResult;
@@ -217,6 +232,8 @@ export function createGatewayServer(
 
           return invocationContext.invoke(metaTool.name, { argumentCount: Object.keys(rawParams).length }, async () => {
             argumentSanitizer.validate(rawParams);
+            if (clientGate?.needsApproval(metaTool.name)) await clientGate.approve(metaTool.name, argsObj);
+            await clientGate?.check(metaTool.name);
 
             if (jevGuardrail) {
               await jevGuardrail.validate(metaTool.name, { intent, ...rawParams }, undefined, exchange.signal);
@@ -239,6 +256,7 @@ export function createGatewayServer(
             outboundSecretLeakGuard.validate(rawParams);
 
             try {
+              await clientGate?.check(targetToolName);
               const rawResult = await registry.call(targetToolName, rawParams, exchange);
               requireInput(!isInputRequiredResult(rawResult));
               const sanitizedResult = sanitizeToolResult(rawResult);

@@ -220,7 +220,7 @@ function drawRows() {
     input.setAttribute('role', 'switch');
     input.setAttribute('aria-label', item.name + ' 공개');
     input.checked = s.draft.has(item.key);
-    input.disabled = !!s.saving;
+    input.disabled = !!s.saving || !!document.documentElement.dataset.readonly;
     const describe = () => { label.textContent = input.checked ? '공개' : '비공개'; };
     input.onchange = () => {
       if (input.checked) s.draft.add(item.key);

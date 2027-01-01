@@ -6,6 +6,7 @@ import {
 } from "../audit/auditLogger.js";
 
 export interface GatewayRequestContext {
+  readonly oauthClientId?: string | undefined;
   readonly enterprise?: EnterpriseDecision | undefined;
   readonly requestId?: string | undefined;
   readonly userId?: string | undefined;
@@ -57,6 +58,7 @@ export class ToolInvocationContext {
         const creditsUsed = pending ? 0 : calculateCredits(toolName, requestBytes, responseBytes);
 
         void this.auditLogger.log({
+          oauthClientId: this.requestContext.oauthClientId,
           requestId,
           userId,
           apiKeyId,
@@ -103,6 +105,7 @@ export class ToolInvocationContext {
         const creditsUsed = calculateCredits(toolName, requestBytes, responseBytes);
 
         void this.auditLogger.log({
+          oauthClientId: this.requestContext.oauthClientId,
           requestId,
           userId,
           apiKeyId,

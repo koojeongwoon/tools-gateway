@@ -1,3 +1,4 @@
+// Standalone daemon experiments only. The Gateway serves src/console through consoleHtml.ts.
 export const DASHBOARD_HTML = `<!DOCTYPE html>
 <html lang="ko">
 <head>

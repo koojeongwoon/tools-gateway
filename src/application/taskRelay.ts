@@ -86,6 +86,7 @@ export class TaskRelay {
     outcome: "SUCCESS" | "FORBIDDEN" | "ERROR" = "SUCCESS") {
     this.audit.log({
       userId: actor.principal.userId, apiKeyId: actor.principal.apiKeyId, requestId: actor.context.requestId,
+      oauthClientId: actor.principal.oauthClientId,
       toolName: tool, enterprise: actor.context.enterprise, status: outcome,
       statusCode: { SUCCESS: 200, FORBIDDEN: 403, ERROR: 503 }[outcome], durationMs: 0,
       arguments: { action, task: createHash("sha256").update(id).digest("hex").slice(0, 16), status },
@@ -111,7 +112,8 @@ export class TaskRelay {
     requireInput(grant.personal ? signature === grant.signature : !signature);
     const modes = exchange.input?.modes ?? { form: false, url: false };
     requireInput((!modes.form || grant.form) && (!modes.url || grant.domains.length));
-    const id = await this.journal.reserve({ owner, source: route.upstreamId, prefix, tool: route.publicName,
+    const id = await this.journal.reserve({ owner, oauthClientId: actor.principal.oauthClientId,
+      source: route.upstreamId, prefix, tool: route.publicName,
       signature: grant.signature, modes });
     if (!id) throw new Error("Too many outstanding tasks. Check or cancel previous tasks.");
     let committed = false;
@@ -141,6 +143,9 @@ export class TaskRelay {
   private async authorized(actor: TaskActor, row: TaskRecord) {
     const principal = await actor.verify();
     if (principal.userId !== row.owner) return;
+    // Web owners retain their existing metadata-only refresh/cancel controls.
+    if (!actor.webDelegation && (row.oauthClientId || principal.clientPolicy)
+      && row.oauthClientId !== principal.oauthClientId) return;
     const discovery = await GatewayDiscovery.forRequest({
       config: this.config, requestToolRegistryBuilder: this.builder, smartDispatch: false,
     }, principal, ".", false);

@@ -47,7 +47,7 @@ async function fixture(support = true) {
   const upstream = Fastify({ forceCloseConnections: true });
   const remote = new InMemoryTaskStore();
   const journal = memoryJournal();
-  const state = { allowed: true, enabled: true, form: true, ordinary: false, signature: "s", version: "v1",
+  const state = { clientId: "desktop", allowed: true, enabled: true, form: true, ordinary: false, signature: "s", version: "v1",
     upstreamId: "", calls: 0, advertised: false, revokeOnRead: false, interrupt: "", seen: [] as string[] };
   const handler = createMcpHandler(() => {
     const ext = new TasksExtension(remote);
@@ -99,7 +99,7 @@ async function fixture(support = true) {
   registerMcpRoutes(app, { config, tasks,
     auditLogger: { log } as unknown as AuditLogger, requestToolRegistryBuilder: builder,
     oauthConfig: loadMcpOAuthConfig({}), oauthVerifier: { verify: async userId => ({
-      userId, scopes: ["tool:*"], systemRole: "USER", toolPatterns: state.allowed ? ["kb.*"] : [],
+      userId, oauthClientId: state.clientId, scopes: ["tool:*"], systemRole: "USER", toolPatterns: state.allowed ? ["kb.*"] : [],
     }) },
     elicitation: new ElicitationRelay("tenant", settings, { issue: vi.fn(), consume: vi.fn() }, { log }),
   });
@@ -190,7 +190,11 @@ describe("modern task delegation", () => {
     const f = await fixture();
     try {
       const taskId = await f.start();
+      expect(f.journal.entries.get(taskId)?.oauthClientId).toBe("desktop");
       for (const method of ["tasks/get", "tasks/cancel"]) {
+        f.state.clientId = "another-client";
+        expect((await f.request(method, { taskId }, "a")).error.code).toBe(-32602);
+        f.state.clientId = "desktop";
         expect((await f.request(method, { taskId }, "b")).error.code).toBe(-32602);
         expect((await f.request(method, { taskId }, "a", false)).error.code).toBe(-32021);
       }

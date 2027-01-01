@@ -53,7 +53,7 @@ describe.skipIf(!url)("enterprise context in PostgreSQL", () => {
     const logger = new AuditLogger(pool, { flushIntervalMs: 60000 });
     try {
       await admin.query("CREATE SCHEMA " + schema);
-      for (const version of [1, 2, 3, 6, 7, 9, 13, 16, 18]) {
+      for (const version of [1, 2, 3, 6, 7, 9, 13, 16, 18, 19, 20]) {
         await pool.query(migrations.find(m => m.version === version)!.sql);
       }
       await pool.query("INSERT INTO users(id,email,name,tenant_id) VALUES ('a','a@example.invalid','A','t'),('b','b@example.invalid','B','t')");

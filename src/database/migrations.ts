@@ -436,4 +436,43 @@ CREATE INDEX mcp_tasks_active ON mcp_tasks(tenant_id,source_id,owner_id)
   WHERE status IN ('creating','working','input_required');
 `,
   },
+  {
+    version: 20,
+    name: "gateway_menu_and_client_access",
+    sql: `
+-- A missing scope keeps pre-migration grants. An empty, configured scope denies all.
+CREATE TABLE gateway_access_policies (
+  tenant_id VARCHAR(100) NOT NULL, scope TEXT NOT NULL, revision UUID NOT NULL,
+  document JSONB NOT NULL CHECK (octet_length(document::text) <= 1048576),
+  updated_by VARCHAR(64) REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (tenant_id, scope)
+);
+CREATE TABLE gateway_access_changes (
+  id BIGSERIAL PRIMARY KEY, tenant_id VARCHAR(100) NOT NULL, scope TEXT NOT NULL,
+  actor_id VARCHAR(64) REFERENCES users(id) ON DELETE SET NULL,
+  description TEXT NOT NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
+);
+CREATE INDEX gateway_access_changes_scope ON gateway_access_changes(tenant_id,scope,id DESC);
+CREATE TABLE gateway_client_observations (
+  tenant_id VARCHAR(100) NOT NULL, scope TEXT NOT NULL, client_id VARCHAR(256) NOT NULL,
+  last_seen TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (tenant_id, scope, client_id)
+);
+CREATE TABLE gateway_execution_approvals (
+  id UUID PRIMARY KEY, tenant_id VARCHAR(100) NOT NULL, scope TEXT NOT NULL,
+  revision UUID NOT NULL, user_id VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  client_id VARCHAR(256) NOT NULL, tool TEXT NOT NULL,
+  fingerprint CHAR(64) NOT NULL, state TEXT NOT NULL DEFAULT 'pending'
+    CHECK (state IN ('pending','approved','rejected','consumed')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  expires_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp() + INTERVAL '5 minutes'
+);
+CREATE UNIQUE INDEX gateway_execution_pending ON gateway_execution_approvals
+  (tenant_id,user_id,fingerprint) WHERE state IN ('pending','approved','rejected');
+CREATE INDEX gateway_execution_expiry ON gateway_execution_approvals(expires_at);
+ALTER TABLE tool_usage_logs ADD COLUMN oauth_client_id VARCHAR(256), ALTER COLUMN tool_name TYPE TEXT;
+ALTER TABLE mcp_tasks ADD COLUMN oauth_client_id VARCHAR(256);
+`,
+  },
 ];

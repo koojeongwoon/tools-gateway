@@ -29,12 +29,12 @@ export class PostgresTaskJournal implements TaskJournal {
                   count(*) FILTER (WHERE source_id=$3) AS shared
            FROM live WHERE status IN ('creating','working','input_required')
          )
-         INSERT INTO mcp_tasks(tenant_id, owner_id, source_id, prefix, tool, signature, modes, id, expires_at)
-         SELECT $1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp()+interval '2 minutes' FROM counts
+         INSERT INTO mcp_tasks(tenant_id, owner_id, source_id, prefix, tool, signature, modes, id, expires_at, oauth_client_id)
+         SELECT $1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp()+interval '2 minutes',$13 FROM counts
          WHERE active < $9 AND owned < $10 AND shared < $11 AND (SELECT count(*) FROM live) < $12
            AND EXISTS (SELECT 1 FROM users WHERE id=$2 AND tenant_id=$1 AND is_active AND lifecycle_status='ACTIVE')`,
         [this.tenant, target.owner, target.source, target.prefix, target.tool, target.signature, target.modes, id,
-          this.limits.active, this.limits.perUser, this.limits.perSource, this.limits.retained]);
+          this.limits.active, this.limits.perUser, this.limits.perSource, this.limits.retained, target.oauthClientId ?? null]);
       await client.query("COMMIT");
       return saved.rowCount ? id : undefined;
     } catch (error) {
@@ -63,7 +63,7 @@ export class PostgresTaskJournal implements TaskJournal {
       `UPDATE mcp_tasks SET lease=$4, lease_until=clock_timestamp()+interval '45 seconds'
        WHERE tenant_id=$1 AND owner_id=$2 AND id=$3 AND remote IS NOT NULL AND expires_at>clock_timestamp()
          AND (lease_until IS NULL OR lease_until < clock_timestamp())
-       RETURNING id, owner_id AS owner, source_id AS source, prefix, tool, signature, modes,
+       RETURNING id, owner_id AS owner, oauth_client_id AS "oauthClientId", source_id AS source, prefix, tool, signature, modes,
                  remote, status, progress, lease, created_at AS created, expires_at AS expires`,
       [this.tenant, owner, id, randomUUID()]);
     const row = result.rows[0];

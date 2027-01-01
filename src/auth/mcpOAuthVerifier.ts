@@ -7,6 +7,7 @@ import {
 } from "jose";
 import type { AuthenticatedPrincipal } from "./scopeGuard.js";
 import { EnsureLocalUserService } from "../users/ensureLocalUser.js";
+import { oauthClientId } from "../domain/clientPolicy.js";
 
 export interface McpOAuthConfig {
   resource: string;
@@ -78,6 +79,8 @@ export class McpOAuthVerifier {
     ) {
       return undefined;
     }
+    const client = oauthClientId.optional().safeParse(payload.client_id);
+    if (!client.success) return;
     const userVersion = Number(payload.user_version ?? 1);
     if (!Number.isSafeInteger(userVersion) || userVersion < 1) return undefined;
 
@@ -111,7 +114,7 @@ export class McpOAuthVerifier {
       if (!accessState.rowCount) return undefined;
     }
 
-    return { subject: payload.sub, tenantId: payload.tenant_id, email: payload.email,
+    return { subject: payload.sub, tenantId: payload.tenant_id, email: payload.email, clientId: client.data,
       name: payload.name, expires: payload.exp, userVersion, serviceAccessClientId, serviceAccessVersion };
   }
 
@@ -160,6 +163,7 @@ export class McpOAuthVerifier {
       if (!row) return undefined;
       return {
         userId: row.user_id,
+        ...(identity.clientId && { oauthClientId: identity.clientId }),
         systemRole: row.system_role,
         toolPatterns: row.tool_patterns,
         scopes: row.tool_patterns.map((pattern) => `tool:${pattern}`),

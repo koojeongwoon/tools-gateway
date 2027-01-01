@@ -22,7 +22,7 @@ describe.skipIf(!url)("durable task handles", () => {
     const current: TaskProgress = { status: "working", progress: null, expires: new Date(Date.now() + 60_000) };
     try {
       await root.query("CREATE SCHEMA " + schema);
-      for (const version of [1, 2, 8, 9, 18, 19]) await pool.query(migrations.find(m => m.version === version)!.sql);
+      for (const version of [1, 2, 8, 9, 18, 19, 20]) await pool.query(migrations.find(m => m.version === version)!.sql);
       await pool.query(`INSERT INTO users(id,email,name,tenant_id,system_role)
         SELECT i, i||'@example.org', i, 'tenant','USER' FROM unnest('{first,second,third,fourth}'::text[]) i`);
       const results = await Promise.all(Array.from({ length: 12 }, () => service().reserve(target)));
