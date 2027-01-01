@@ -1,4 +1,5 @@
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { boundResponse, catalogResponseLimit } from "./catalogLimits.js";
 import { randomUUID } from "node:crypto";
 import { base64Size } from "../policy/attachmentEncoding.js";
 
@@ -13,6 +14,8 @@ type Send = Parameters<StreamableHTTPClientTransport["send"]>;
  */
 export function upstreamFetch(input: FetchInput, init?: RequestInit): Promise<Response> {
   const json = init?.body;
+  const limit = init?.method === "POST" && catalogResponseLimit(json);
+  if (limit) return fetch(input, init).then(response => boundResponse(response, limit));
   if (typeof json !== "string" || json.length < LARGE || init?.method !== "POST") {
     return fetch(input, init);
   }

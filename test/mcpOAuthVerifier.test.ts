@@ -37,7 +37,7 @@ describe("MCP OAuth verifier", () => {
       toolPatterns: ["knowledge.*", "github.search"],
       scopes: ["tool:knowledge.*", "tool:github.search"],
     });
-    expect(query).toHaveBeenNthCalledWith(2, expect.stringContaining("WHERE u.id = $1"), ["tg-user-1", true]);
+    expect(query).toHaveBeenNthCalledWith(2, expect.stringContaining("WHERE u.id = $1"), ["tg-user-1", true, []]);
   });
 
   it.each([

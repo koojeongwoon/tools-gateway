@@ -10,19 +10,24 @@ import type { UpstreamConfig } from "../src/config/upstreamConfig.js";
 import { DiscoveryCache } from "../src/upstream/discoveryCache.js";
 import { requestConnections } from "../src/upstream/requestConnections.js";
 import { ToolRegistry } from "../src/upstream/toolRegistry.js";
+import { CatalogManagement } from "../src/application/catalogManagement.js";
+import { RemoteCatalogProbe } from "../src/upstream/catalogProbe.js";
+import { memoryPublications } from "./catalogFixture.js";
 
-async function fixture() {
+async function fixture(management: boolean | "personal" = false) {
+  const personal = management === "personal";
   const upstream = Fastify({ forceCloseConnections: true });
   const gateway = Fastify({ forceCloseConnections: true });
   const calls: string[] = [];
   const state = {
     ttl: 10_000, title: "lookup", revoked: false, hidden: "hidden", permission: "kb.*",
     legacy: false, delay: false, cancelled: 0, badResource: false, invalidOutput: false,
+    removed: false, tooLarge: false, promptsOnly: false, loop: false, holdList: false, interrupted: 0,
     prompt: "Summarize", resource: "Guide", empty: false, paged: false,
   };
   const handler = createMcpHandler(() => {
     const server = new McpServer({ name: "peer", version: "1" }, {
-      capabilities: { tools: {}, prompts: {}, resources: {} },
+      capabilities: { tools: {}, prompts: {}, ...(!state.promptsOnly && { resources: {} }) },
       cacheHints: { "tools/list": { ttlMs: state.ttl, cacheScope: "public" } },
     });
     server.server.setRequestHandler("tools/list", ({ params }) => params?.cursor === "next" ? {
@@ -55,14 +60,17 @@ async function fixture() {
       }
       return { content: [{ type: "text", text: "done" }], structuredContent: { value: state.invalidOutput ? 1 : "done" } };
     });
-    server.server.setRequestHandler("resources/list", () => ({
-      resources: [{ name: state.resource, uri: "kb://internal/doc" }, { name: "hidden", uri: "kb://internal/private" }],
+    if (!state.promptsOnly) server.server.setRequestHandler("resources/list", ({ params }) => ({
+      resources: state.removed ? [] : params?.cursor === "more" ? [{ name: state.resource, uri: "kb://internal/doc" }]
+        : state.paged ? [{ name: "hidden", uri: "kb://internal/private" }]
+        : [{ name: state.resource, uri: "kb://internal/doc" }, { name: "hidden", uri: "kb://internal/private" }],
+      ...((state.loop || state.paged && !params?.cursor) && { nextCursor: "more" }),
     }));
-    server.server.setRequestHandler("resources/read", ({ params }) => ({
+    if (!state.promptsOnly) server.server.setRequestHandler("resources/read", ({ params }) => ({
       contents: [{ uri: state.badResource ? "kb://internal/private" : params.uri, text: "contact alice@example.com" }],
     }));
     server.server.setRequestHandler("prompts/list", () => ({
-      prompts: [{ name: "summary", description: state.prompt, arguments: [{ name: "query", required: true }] }, { name: "hidden" }],
+      prompts: state.removed ? [] : [{ name: "summary", description: state.prompt, arguments: [{ name: "query", required: true }] }, { name: "hidden" }],
     }));
     server.server.setRequestHandler("prompts/get", ({ params }) => ({
       messages: [{ role: "user", content: { type: "text", text: params.name + " " + params.arguments?.query } }],
@@ -72,6 +80,12 @@ async function fixture() {
   upstream.post("/mcp", async (req, reply) => {
     const method = (req.body as { method: string }).method;
     calls.push(method);
+    if (personal && req.headers.authorization !== "Bearer own-credential") return reply.code(403).send({});
+    if (state.holdList && method === "resources/list") {
+      await new Promise<void>(resolve => reply.raw.once("close", () => { state.interrupted++; resolve(); }));
+      return;
+    }
+    if (state.tooLarge && method === "resources/list") return reply.send({ padding: "x".repeat(300_000) });
     if (state.legacy && method === "server/discover") return reply.code(400).send({});
     const controller = new AbortController();
     reply.raw.once("close", () => { if (!reply.raw.writableFinished) controller.abort(); });
@@ -86,16 +100,32 @@ async function fixture() {
     catalog: { prompts: ["summary"], resources: [{ name: "guide", uri: "kb://internal/doc" }] },
     enabled: true, transport: "streamable-http", networkScope: "cluster", endpoint, headers: {}, timeoutMs: 3000,
   };
+  if (management) delete source.catalog;
   const cache = new DiscoveryCache();
   const subscriptions = new CatalogSubscriptions(40, 5000, 3, 1);
   const exchange = vi.fn(async () => "delegated-" + calls.length);
-  const builder = new RequestToolRegistryBuilder(new ToolRegistry([]), undefined, requestConnections(cache),
-    undefined, [source], { exchange });
+  const store = memoryPublications();
+  const validate = vi.fn(async () => {});
+  const custom = {
+    list: vi.fn(async (id: string) => id === "a" ? store.custom : []),
+    getDecryptedAuthValue: vi.fn(async (id: string) => id === "a"
+      ? { authType: "bearer", authHeaderName: "Authorization", authValue: "own-credential" } : undefined),
+  };
+  const upstreams = personal ? [] : [source];
+  if (personal) {
+    store.admin = false;
+    store.custom = [{ id: "personal-id", toolPrefix: "kb", endpointUrl: endpoint, updatedAt: "now", isEnabled: true }];
+    store.load = async id => id === "a" ? store : memoryPublications();
+  }
+  const builder = new RequestToolRegistryBuilder(new ToolRegistry([]), personal ? custom : undefined, requestConnections(cache),
+    validate, upstreams, { exchange });
   const verify = vi.fn(async (userId: string) => state.revoked ? undefined : ({
     userId, systemRole: "USER", scopes: ["tool:*"], toolPatterns: [state.permission],
   }));
+  const config = { upstreams, toolPolicy: { default: "deny" as const, allow: personal ? [] : ["kb.*"], deny: ["kb.private"] } };
+  const catalog = new CatalogManagement(config, "test", store, new RemoteCatalogProbe(custom, { exchange }, validate));
   registerMcpRoutes(gateway, {
-    config: { upstreams: [source], toolPolicy: { default: "deny", allow: ["kb.*"], deny: ["kb.private"] } },
+    config, ...(management && { catalogReader: catalog }),
     oauthConfig: loadMcpOAuthConfig({}), oauthVerifier: { verify }, subscriptions, requestToolRegistryBuilder: builder,
   });
   const url = new URL("/mcp", await gateway.listen({ port: 0, host: "127.0.0.1" }));
@@ -114,10 +144,158 @@ async function fixture() {
     await handler.close();
     await upstream.close();
   }
-  return { state, calls, exchange, connect, close, subscriptions, verify, cache, gateway, source };
+  return { state, calls, exchange, connect, close, subscriptions, verify, cache, gateway, source, store, catalog, custom, validate };
 }
 
 describe("SDK → Gateway → SDK HTTP relay", () => {
+  const manager = { userId: "operator", token: "operator-subject" };
+  const signal = new AbortController().signal;
+  it.each(["auto", "legacy"] as const)("discovers, publishes and revokes %s entries without static aliases", async mode => {
+    const f = await fixture(true);
+    try {
+      f.state.legacy = mode === "legacy";
+      f.state.paged = true;
+      const before = await f.connect("a", mode);
+      expect(before.getServerCapabilities()?.resources).toBeUndefined();
+      expect(before.getServerCapabilities()?.prompts).toBeUndefined();
+      expect(f.calls).toHaveLength(0);
+      const page = await f.catalog.inspect(manager, f.source.id, signal);
+      expect(page.items).toHaveLength(4);
+      expect(f.calls.filter(method => method === "resources/list")).toHaveLength(2);
+      expect(f.exchange).toHaveBeenCalledWith(manager.token, f.source.auth, expect.any(AbortSignal));
+      const resource = page.items.find(item => item.name === "Guide")!;
+      const prompt = page.items.find(item => item.name === "summary")!;
+      const saved = await f.catalog.save(manager, page.id, page.version, [resource.key, prompt.key], signal);
+      expect(f.calls).not.toContain("tools/list");
+      expect(f.calls).not.toContain("resources/read");
+      expect(f.calls).not.toContain("prompts/get");
+      const client = await f.connect("a", mode, "?delimiter=_");
+      expect(client.getServerCapabilities()?.resources).toBeDefined();
+      expect(client.getServerCapabilities()?.prompts).toBeDefined();
+      expect((await client.listResources()).resources.map(i => i.uri)).toEqual([resource.exposed]);
+      expect((await client.listPrompts()).prompts.map(i => i.name)).toEqual(["kb_summary"]);
+      expect((await client.readResource({ uri: resource.exposed })).contents[0]!.uri).toBe(resource.exposed);
+      expect((await client.getPrompt({ name: "kb_summary", arguments: { query: "ok" } })).messages[0]?.content)
+        .toMatchObject({ text: "summary ok" });
+      f.state.removed = true;
+      await expect(client.readResource({ uri: resource.exposed }, { cacheMode: "bypass" })).rejects.toThrow();
+      await expect(client.getPrompt({ name: "kb_summary" })).rejects.toThrow();
+      f.state.removed = false;
+      await f.catalog.save(manager, page.id, saved.version, [], signal);
+      const revoked = await f.connect("a", mode);
+      expect(revoked.getServerCapabilities()?.resources).toBeUndefined();
+      await expect(client.getPrompt({ name: "kb_summary" })).rejects.toThrow();
+      expect(f.calls.filter(op => op === "prompts/get")).toHaveLength(1);
+      expect(f.calls.filter(op => op === "resources/read")).toHaveLength(1);
+    } finally { await f.close(); }
+  });
+
+  it("uses only fresh owner credentials and revalidates the personal endpoint without listing unrelated tools", async () => {
+    const f = await fixture("personal");
+    try {
+      const actor = { userId: "a", token: "never-send-to-personal" };
+      const inspected = await f.catalog.inspect(actor, "personal-id", signal);
+      expect(inspected.personal).toBe(true);
+      expect(JSON.stringify(inspected)).not.toMatch(/own-credential|never-send|127.0.0.1/);
+      const prompt = inspected.items.find(i => i.name === "summary")!;
+      await f.catalog.save(actor, inspected.id, inspected.version, [prompt.key], signal);
+      const other = await f.connect("b");
+      expect(other.getServerCapabilities()?.prompts).toBeUndefined();
+      const client = await f.connect("a");
+      expect((await client.listPrompts()).prompts.map(p => p.name)).toEqual(["kb.summary"]);
+      expect((await client.getPrompt({ name: "kb.summary" })).messages).toHaveLength(1);
+      expect(f.calls).not.toContain("tools/list");
+      expect(f.exchange).not.toHaveBeenCalled();
+      expect(f.validate).toHaveBeenCalledTimes(4);
+      expect(f.custom.getDecryptedAuthValue).toHaveBeenCalledWith("a", "kb", "personal-id");
+      f.validate.mockRejectedValue(new Error("private network"));
+      const before = f.calls.length;
+      await expect(client.getPrompt({ name: "kb.summary" })).rejects.toThrow();
+      const unavailable = await f.catalog.inspect(actor, inspected.id, signal);
+      expect(unavailable).toMatchObject({ resource: "unavailable", prompt: "unavailable", count: 1 });
+      expect(f.calls).toHaveLength(before);
+      expect(f.custom.getDecryptedAuthValue).toHaveBeenCalledTimes(4);
+    } finally { await f.close(); }
+  });
+
+  it("aborts an unfinished discovery stream, releases its slot and does not retain an SDK list", async () => {
+    const f = await fixture(true);
+    try {
+      f.state.holdList = true;
+      const stop = new AbortController();
+      const first = f.catalog.inspect(manager, f.source.id, stop.signal);
+      await vi.waitFor(() => expect(f.calls).toContain("resources/list"));
+      await expect(f.catalog.inspect(manager, f.source.id, signal)).rejects.toMatchObject({ status: 429 });
+      stop.abort();
+      expect((await first).items).toEqual([]);
+      await vi.waitFor(() => expect(f.state.interrupted).toBe(1));
+      f.state.holdList = false;
+      expect((await f.catalog.inspect(manager, f.source.id, signal)).items).toHaveLength(4);
+      expect(f.cache.stats).toEqual({ entries: 0, bytes: 0 });
+    } finally { await f.close(); }
+  });
+
+  it("isolates unsupported or oversized lists and cyclic pagination from a working prompt list", async () => {
+    const f = await fixture(true);
+    try {
+      expect((await f.catalog.inspect({ userId: "a" }, f.source.id, signal)).prompt).toBe("login");
+      expect(f.exchange).not.toHaveBeenCalled();
+      f.state.promptsOnly = true;
+      const only = await f.catalog.inspect(manager, f.source.id, signal);
+      expect(only).toMatchObject({ resource: "unsupported", prompt: "ok" });
+      expect(f.calls).not.toContain("resources/list");
+      f.state.promptsOnly = false;
+      f.state.loop = true;
+      const loop = await f.catalog.inspect(manager, f.source.id, signal);
+      expect(loop).toMatchObject({ resource: "limit", prompt: "ok" });
+      expect(loop.items.every(i => i.kind === "prompt")).toBe(true);
+      f.state.loop = false;
+      f.state.tooLarge = true;
+      const oversized = await f.catalog.inspect(manager, f.source.id, signal);
+      expect(oversized).toMatchObject({ resource: "limit", prompt: "ok" });
+      expect(f.cache.stats.entries).toBe(0);
+    } finally { await f.close(); }
+  });
+
+  it("re-reads the saved identity immediately before dispatch and bypasses policy I/O for tool calls", async () => {
+    const f = await fixture(true);
+    try {
+      const page = await f.catalog.inspect(manager, f.source.id, signal);
+      await f.catalog.save(manager, page.id, page.version, [page.items.find(i => i.name === "summary")!.key], signal);
+      const client = await f.connect();
+      const load = vi.spyOn(f.store, "load");
+      await client.listTools();
+      await client.callTool({ name: "kb.lookup" });
+      expect(load).not.toHaveBeenCalled();
+      load.mockResolvedValueOnce(f.store).mockResolvedValueOnce(memoryPublications());
+      await expect(client.getPrompt({ name: "kb.summary" })).rejects.toThrow();
+      expect(f.calls).not.toContain("prompts/get");
+      load.mockRejectedValueOnce(new Error("database unavailable"));
+      await expect(client.getPrompt({ name: "kb.summary" })).rejects.toThrow();
+      expect(f.calls).not.toContain("prompts/get");
+    } finally { await f.close(); }
+  });
+
+  it("refreshes a running subscription on publication changes without a server restart", async () => {
+    const f = await fixture(true);
+    try {
+      const page = await f.catalog.inspect(manager, f.source.id, signal);
+      const keys = page.items.filter(i => i.kind === "resource").map(i => i.key);
+      const saved = await f.catalog.save(manager, page.id, page.version, keys, signal);
+      const client = await f.connect();
+      const changed = vi.fn();
+      client.setNotificationHandler("notifications/resources/list_changed", changed);
+      f.calls.length = 0;
+      const sub = await client.listen({ resourcesListChanged: true });
+      await vi.waitFor(() => expect(f.calls.filter(m => m === "resources/list").length).toBeGreaterThan(1));
+      await f.catalog.save(manager, page.id, saved.version, keys.slice(0, 1), signal);
+      await vi.waitFor(() => expect(changed).toHaveBeenCalledOnce());
+      expect((await client.listResources()).resources).toHaveLength(1);
+      expect(f.calls).not.toContain("tools/list");
+      expect(f.calls).not.toContain("prompts/list");
+      await sub.close();
+    } finally { await f.close(); }
+  });
   it("reuses a complete paginated list and partitions it by owner credentials and upstream revision", async () => {
     const f = await fixture();
     try {

@@ -7,6 +7,8 @@ export interface Binding {
   grant: string;
   target: string;
   exposed: string;
+  /** The target is a digest. Resolve it against the caller's current upstream listing. */
+  discovered?: true;
 }
 
 export interface Catalog {
@@ -14,7 +16,7 @@ export interface Catalog {
   resources: Binding[];
 }
 
-/** Only operator-defined addresses can cross the boundary, never a URI supplied by a client. */
+/** Explicit YAML bindings remain the default until the first management save. */
 export function visibleCatalog(
   upstreams: readonly UpstreamConfig[], policy: Pick<ToolAccessPolicy, "allows">, delimiter: string,
 ): Catalog {

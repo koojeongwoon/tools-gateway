@@ -27,7 +27,7 @@ Vault -> ESO -> Gateway environment -> upstream Authorization header
 - 사용자 임의 URL 등록은 소유자별 `provider-credential`만 지원하며 IAM 사용자 신원을 외부 URL에 위임하지 않습니다.
 - Gateway는 Vault에 직접 접근하지 않습니다.
 - Gateway Service는 `ClusterIP`를 유지하고 `/mcp`만 인증이 강제된 Traefik Ingress로 공개합니다.
-- 도구 조회와 실행, 취소, 진행률을 중개합니다. 운영자가 허용한 프롬프트와 리소스도 조회할 수 있습니다. [설정과 권한, 구독 및 메모리 한도](docs/mcp-gateway.md)를 참고하세요.
+- 도구 조회와 실행, 취소, 진행률을 중개합니다. 대시보드의 **MCP 공개 설정**에서 서버별 리소스와 프롬프트를 자동 탐색하고 공개할 항목을 선택할 수 있습니다. [설정과 권한, 구독 및 메모리 한도](docs/mcp-gateway.md)를 참고하세요.
 
 ### MCP 클라이언트 호환성
 
@@ -194,6 +194,7 @@ pnpm start
 
 기본 endpoint:
 
+- 리소스와 프롬프트 공개 설정은 SSO 로그인 후 `/catalog`에서 관리합니다.
 - MCP: `POST /mcp`
 - Public MCP: `POST https://tools-gateway.lynply.com/mcp` (OAuth Bearer 액세스 토큰 필수)
 - Liveness: `GET /healthz`
