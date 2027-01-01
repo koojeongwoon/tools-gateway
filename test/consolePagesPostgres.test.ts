@@ -14,7 +14,9 @@ describe.skipIf(!db)("console deep links and menu grants", () => {
       const home = await get("/");
       expect(parseGatewayConfig(f.config).enterprisePolicy?.revision).toBe(3);
       expect(home.statusCode).toBe(200);
-      for (const name of ["main.css", "gateway.css", "main.js"]) expect(home.body).toContain("/console/" + name);
+      for (const name of ["main.css", "gateway.css", "main.js"]) {
+        expect(home.body).toContain("/" + name + '"');
+      }
       expect(home.body).not.toMatch(/<style|data-readonly|<script>/);
       for (const path of [...paths, "/catalog?mcp=cancelled", "/tasks?mcp=failed"]) {
         const page = await get(path);
