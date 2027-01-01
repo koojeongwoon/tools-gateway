@@ -47,6 +47,7 @@ export interface RegistryOptions {
   refresh?: boolean | undefined;
   list?: boolean;
   catalogSources?: ReadonlySet<string> | undefined;
+  onlySource?: string;
 }
 
 interface ConnectionScope extends RegistryOptions {
@@ -94,7 +95,8 @@ export class RequestToolRegistryBuilder {
       return sharedRegistry(this.baseRegistry);
     }
 
-    const candidates = this.delegatedUpstreams.filter(source => !options.catalogSources || options.catalogSources.has(source.id));
+    const sources = options.onlySource ? new Set([options.onlySource]) : options.catalogSources;
+    const candidates = this.delegatedUpstreams.filter(source => !sources || sources.has(source.id));
     const delegated = restrictions ? candidates.filter(upstream =>
       (!restrictions.requestedTool || restrictions.requestedTool.startsWith(upstream.toolPrefix + "."))
       && restrictions.access.allowDelegation(upstream, restrictions.grants)) : candidates;
@@ -102,7 +104,7 @@ export class RequestToolRegistryBuilder {
       throw new Error("Gateway delegation is not configured for this authenticated request");
     }
 
-    const personalIds = options.catalogSources && [...options.catalogSources].filter(id => !this.configured.some(s => s.id === id));
+    const personalIds = sources && [...sources].filter(id => !this.configured.some(s => s.id === id));
     let customUpstreams: readonly CustomMcpUpstream[] = [];
     if (this.customUpstreams && !restrictions?.access.organization) {
       if (!personalIds) customUpstreams = await this.customUpstreams.list(principal.userId);
@@ -110,7 +112,7 @@ export class RequestToolRegistryBuilder {
     }
     const enabled = customUpstreams.filter(upstream => upstream.isEnabled && upstream.toolPrefix !== "gateway"
       && !this.configured.some(s => s.id === upstream.id || s.toolPrefix === upstream.toolPrefix)
-      && (!options.catalogSources || options.catalogSources.has(upstream.id))
+      && (!sources || sources.has(upstream.id))
       && (!restrictions || restrictions.access.allowCustom(upstream.toolPrefix)));
     if (delegated.length === 0 && enabled.length === 0) {
       return sharedRegistry(this.baseRegistry);

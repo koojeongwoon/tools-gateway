@@ -31,6 +31,9 @@ import { CustomUpstreamService } from "./api/customUpstreamService.js";
 import { EnvelopeCrypto } from "./crypto/envelopeCrypto.js";
 import { AuditLogger } from "./audit/auditLogger.js";
 import { EnterpriseReader, registerEnterpriseRoutes } from "./api/enterpriseRoutes.js";
+import { TaskManagement } from "./application/taskManagement.js";
+import { TaskRelay } from "./application/taskRelay.js";
+import { PostgresTaskJournal } from "./database/taskJournal.js";
 import { ElicitationRelay } from "./application/elicitation.js";
 import { ElicitationSettings } from "./application/elicitationSettings.js";
 import { PostgresInputSettings } from "./database/elicitationStore.js";
@@ -153,12 +156,24 @@ const requestToolRegistryBuilder = new RequestToolRegistryBuilder(
   config.upstreams,
 );
 if (!databasePool || !customUpstreamService) throw new Error("MCP OAuth authentication requires database");
+const probe = new RemoteCatalogProbe(customUpstreamService, delegationClient);
 const catalog = new CatalogManagement(config, lifecycleConfig.tenantId,
   new PostgresPublicationStore(databasePool, lifecycleConfig.tenantId, config.upstreams.map(s => s.id)),
-  new RemoteCatalogProbe(customUpstreamService, delegationClient));
+  probe);
 const auditLogger = new AuditLogger(databasePool);
 const inputSettings = new ElicitationSettings(config, lifecycleConfig.tenantId,
   new PostgresInputSettings(databasePool, lifecycleConfig.tenantId));
+const journal = new PostgresTaskJournal(databasePool, lifecycleConfig.tenantId,
+  new EnvelopeCrypto("mcp-tasks-v1:" + masterSecret));
+const tasks = new TaskRelay(config, requestToolRegistryBuilder, inputSettings, journal, auditLogger);
+// A single bounded sweep, independent of the number of live tasks.
+let sweep: Promise<void> | undefined;
+const sweepTimer = setInterval(() => {
+  sweep ??= journal.prune().catch(() => app.log.warn("MCP task cleanup unavailable"))
+    .finally(() => { sweep = undefined; });
+}, 30_000).unref();
+app.addHook("preClose", async () => { clearInterval(sweepTimer); await sweep; });
+
 if (!redis) throw new Error("MCP input confirmations require Redis");
 const elicitation = new ElicitationRelay(lifecycleConfig.tenantId, inputSettings,
   new RedisInputSessions(redis, new EnvelopeCrypto("mcp-input-v1:" + masterSecret)), auditLogger);
@@ -196,6 +211,8 @@ if (oauthConfig) {
     config,
   );
   registerCatalogRoutes(app, {
+    tasks: new TaskManagement(config, tasks, inputSettings, probe,
+      async id => (await apiKeys.permissions(id)) as { tools: string[]; customToolPatterns: string[] }),
     catalog, elicitation: inputSettings, tenant: oauthConfig.tenantId, origin: new URL(oauthConfig.redirectUri).origin,
     resolveSession: id => sessionStore.resolve(id), userId: session => apiKeys.ensureLocalUser(session),
   });
@@ -254,6 +271,7 @@ registerMcpRoutes(app, {
   oauthVerifier: new McpOAuthVerifier(databasePool, mcpOAuthConfig, undefined, reservedPrefixes),
   catalogReader: catalog,
   elicitation,
+  tasks,
   requestToolRegistryBuilder,
   auditLogger,
   jevGuardrail,

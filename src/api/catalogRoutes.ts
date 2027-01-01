@@ -4,6 +4,8 @@ import type { CatalogManagement } from "../application/catalogManagement.js";
 import type { GatewaySession } from "../auth/oauthSession.js";
 import { CatalogError } from "../domain/catalogPublication.js";
 import type { ElicitationSettings } from "../application/elicitationSettings.js";
+import type { TaskManagement } from "../application/taskManagement.js";
+import { TASKS_HTML } from "../ui/tasksHtml.js";
 import { ELICITATION_HTML } from "../ui/elicitationHtml.js";
 import { CATALOG_HTML } from "../ui/catalogHtml.js";
 import { sessionCookie } from "./sessionCookie.js";
@@ -12,6 +14,11 @@ const id = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const command = z.discriminatedUnion("action", [
   z.object({ action: z.literal("servers") }).strict(),
+  z.object({ action: z.literal("taskSettings") }).strict(),
+  z.object({ action: z.literal("probeTasks"), id }).strict(),
+  z.object({ action: z.literal("saveTasks"), id, version: hash, enabled: z.boolean() }).strict(),
+  z.object({ action: z.literal("taskHistory") }).strict(),
+  z.object({ action: z.literal("taskControl"), id: z.string().uuid(), operation: z.enum(["refresh", "cancel"]) }).strict(),
   z.object({ action: z.literal("inputSettings") }).strict(),
   z.object({ action: z.literal("saveInput"), id, version: hash, form: z.boolean(),
     domains: z.array(z.string().min(1).max(253)).max(16) }).strict(),
@@ -25,6 +32,7 @@ interface Options {
   resolveSession(id: string): Promise<GatewaySession | undefined>;
   userId(session: GatewaySession): Promise<string>;
   elicitation?: Pick<ElicitationSettings, "list" | "save">;
+  tasks?: Pick<TaskManagement, "settings" | "history" | "control" | "inspect">;
   catalog: Pick<CatalogManagement, "list" | "inspect" | "save">;
 }
 
@@ -47,6 +55,7 @@ export function registerCatalogRoutes(app: FastifyInstance, options: Options) {
     }
   });
   page("/catalog", CATALOG_HTML);
+  if (options.tasks) page("/tasks", TASKS_HTML);
   if (options.elicitation) page("/elicitation", ELICITATION_HTML);
   app.post("/api/v1/catalog", { bodyLimit: 20 * 1024 }, async (request, reply) => {
     reply.header("cache-control", "no-store");
@@ -64,7 +73,21 @@ export function registerCatalogRoutes(app: FastifyInstance, options: Options) {
       if (!actor) return reply.code(401).send({ error: "unauthorized" });
       signal.throwIfAborted();
       const action = input.data;
+      const management = () => {
+        if (!options.tasks) throw new CatalogError(404, "unavailable");
+        return options.tasks;
+      };
       switch (action.action) {
+        case "taskSettings":
+          return { servers: (await management().settings.list(actor.userId))
+            .map(({ id, prefix, personal, tasks, version, changed }) => ({ id, prefix, personal, tasks, version, changed })) };
+        case "probeTasks": return { support: await management().inspect(actor, action.id, signal) };
+        case "saveTasks": {
+          const saved = await management().settings.setTasks(actor.userId, action.id, action.version, action.enabled);
+          return { enabled: saved.tasks, version: saved.version };
+        }
+        case "taskHistory": return { history: await management().history(actor.userId) };
+        case "taskControl": return await management().control(actor, action.id, action.operation, signal, request.log);
         case "inputSettings":
           if (!options.elicitation) throw new CatalogError(404, "unavailable");
           return { servers: await options.elicitation.list(actor.userId) };

@@ -5,7 +5,8 @@ import { enterpriseAccess } from "../domain/enterpriseAccess.js";
 import { InputRejected, normalizePolicy, type InputPolicy } from "../domain/elicitation.js";
 import { customConfig, type CustomMcpUpstream } from "./requestToolRegistryBuilder.js";
 
-export type InputSetting = InputPolicy & { signature: string; revision: string };
+export type ServerPolicy = InputPolicy & { tasks?: boolean | undefined };
+export type InputSetting = ServerPolicy & { signature: string; revision: string };
 export interface SettingsSnapshot {
   admin: boolean;
   custom: CustomMcpUpstream[];
@@ -13,9 +14,10 @@ export interface SettingsSnapshot {
 }
 export interface InputSettingsStore {
   read(userId: string, id?: string): Promise<SettingsSnapshot>;
-  write(userId: string, server: CatalogServer, revision: string | undefined, policy: InputPolicy): Promise<InputSetting>;
+  write(userId: string, server: CatalogServer, revision: string | undefined, policy: ServerPolicy): Promise<InputSetting>;
 }
-export interface InputGrant extends InputPolicy {
+export interface InputGrant extends ServerPolicy {
+  personal?: boolean;
   version: string;
   signature: string;
 }
@@ -31,6 +33,7 @@ function describe(server: CatalogServer, saved?: InputSetting) {
     id: u.id, prefix: u.toolPrefix, personal: server.personal,
     organization: u.auth.mode === "gateway-delegation" && !!u.auth.targetOrganizationId,
     changed: !!saved && !current, version, form: current?.form ?? (!saved && knowledge),
+    tasks: saved && !current ? false : saved?.tasks ?? knowledge,
     domains: current?.domains ?? [],
   };
 }
@@ -64,8 +67,24 @@ export class ElicitationSettings {
   async grant(userId: string, id: string, prefix: string): Promise<InputGrant> {
     const [entry] = await this.sources(userId, false, id);
     if (!entry || entry.server.upstream.toolPrefix !== prefix) throw new InputRejected();
-    const { form, domains, version } = describe(entry.server, entry.stored);
-    return { form, domains, version, signature: entry.server.signature };
+    const { form, domains, version, tasks } = describe(entry.server, entry.stored);
+    return { form, domains, version, tasks, personal: entry.server.personal, signature: entry.server.signature };
+  }
+
+  async manageable(userId: string, id: string) {
+    const [entry] = await this.sources(userId, true, id);
+    if (!entry) throw new CatalogError(404, "unknown_server");
+    return entry.server;
+  }
+
+  async setTasks(userId: string, id: string, version: string, tasks: boolean) {
+    const [entry] = await this.sources(userId, true, id);
+    if (!entry) throw new CatalogError(404, "unknown_server");
+    const current = describe(entry.server, entry.stored);
+    if (current.version !== version) throw new CatalogError(409, "version_conflict");
+    const stored = await this.store.write(userId, entry.server, entry.stored?.revision,
+      { form: current.form, domains: current.domains, tasks });
+    return describe(entry.server, stored);
   }
 
   async save(userId: string, id: string, version: string, settings: InputPolicy) {
@@ -75,7 +94,9 @@ export class ElicitationSettings {
     let policy;
     try { policy = normalizePolicy(settings); }
     catch { throw new CatalogError(422, "invalid_domain"); }
-    const stored = await this.store.write(userId, entry.server, entry.stored?.revision, policy);
+    const stored = await this.store.write(userId, entry.server, entry.stored?.revision, {
+      ...policy, tasks: describe(entry.server, entry.stored).tasks,
+    });
     return describe(entry.server, stored);
   }
 }

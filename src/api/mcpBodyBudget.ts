@@ -45,7 +45,9 @@ export function mcpBodyBudget(limit = MCP_BODY_LIMIT): preParsingHookHandler {
   let used = 0;
   return (request, reply, payload, done) => {
     const declared = Number(request.headers["content-length"]);
-    const ceiling = request.headers["mcp-method"] === "subscriptions/listen" ? LISTEN_LIMIT : MCP_BODY_LIMIT;
+    const method = request.headers["mcp-method"];
+    const ceiling = method === "subscriptions/listen" || (typeof method === "string" && method.startsWith("tasks/"))
+      ? LISTEN_LIMIT : MCP_BODY_LIMIT;
     let reserved = 0;
     const release = () => {
       used -= reserved;

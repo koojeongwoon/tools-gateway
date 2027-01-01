@@ -144,7 +144,7 @@ describe("authenticated catalog HTTP adapter", () => {
     const origin = "https://gateway.invalid";
     const headers = { origin, cookie: "tg_session=session", "x-requested-with": "tools-gateway" };
     const version = "c".repeat(64);
-    const setting = { id: "docs", prefix: "kb", version, form: true, domains: ["login.example.org"],
+    const setting = { id: "docs", prefix: "kb", version, form: true, tasks: false, domains: ["login.example.org"],
       personal: false, organization: false, changed: false };
     const elicitation = { list: vi.fn(async () => [setting]), save: vi.fn(async () => setting) };
     registerCatalogRoutes(app, { catalog, elicitation, origin, tenant: "tenant",
