@@ -1,12 +1,31 @@
 import { describe, it, expect } from "vitest";
 import {
   calculateShannonEntropy,
+  containsHighEntropyToken,
   isHighEntropyString,
   maskHighEntropyTokens,
   findHighEntropyTokens,
 } from "../src/crypto/entropy.js";
 
 describe("Shannon Entropy & Secret Leak Detection (Security & Data Protection)", () => {
+  it("applies the complete-token decision across arbitrary chunk boundaries", () => {
+    const values = [
+      "", "한글과 기호!@# english", "01234567-89ab-CdEF-1234-ABCDEFabcdef",
+      "p2Y9aK7qL3vX8nR4mT6cW1fH5sD0jB9uE2gI7oN",
+      "a".repeat(300_000), "a".repeat(100) + " 한글 p2Y9aK7qL3vX8nR4mT6cW1fH5sD0jB9uE2gI7oN!",
+      "abc/+=".repeat(30) + "..." + "ABCDEFGHIJKLMNOPQRSTUVWXYZa-0_A",
+    ];
+    for (const value of values) {
+      const expected = findHighEntropyTokens(value).length > 0;
+      for (const size of [1, 2, 8, 15, 16, 35, 36, 4096]) {
+        function* parts() {
+          for (let i = 0; i < value.length; i += size) yield value.slice(i, i + size);
+        }
+        expect(containsHighEntropyToken(parts())).toBe(expected);
+      }
+    }
+  });
+
   describe("calculateShannonEntropy", () => {
     it("should return 0 for empty string or single repeating character", () => {
       expect(calculateShannonEntropy("")).toBe(0);

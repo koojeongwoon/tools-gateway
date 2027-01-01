@@ -58,7 +58,7 @@ describe("MCP routes", () => {
       try {
         await client.connect(transport);
         expect(client.getProtocolEra()).toBe(mode === "auto" ? "modern" : "legacy");
-        expect(client.getServerCapabilities()?.tools?.listChanged).toBe(false);
+        expect(client.getServerCapabilities()?.tools?.listChanged).toBe(mode === "auto");
         const list = await client.listTools();
         expect(list.tools.map(t => t.name)).toEqual([token + ".lookup"]);
         const result = await client.callTool({ name: token + ".lookup", arguments: {} });
@@ -80,7 +80,7 @@ describe("MCP routes", () => {
     }
   });
 
-  it("authenticates discovery, rejects mismatched versions and never opens a subscription", async () => {
+  it("authenticates discovery, rejects mismatched versions and rejects subscriptions for callers without grants", async () => {
     const app = Fastify();
     const origin = "https://client.example";
     await registerSecurityPlugins(app, { corsOrigins: [origin] });
