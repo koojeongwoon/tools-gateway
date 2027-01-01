@@ -28,6 +28,11 @@ describe("OAuth configuration", () => {
     expect(config?.clientSecret).toBe("secret");
   });
 
+  it("does not request MCP permissions during web SSO", () => {
+    expect(() => loadOAuthConfig({ SSO_ENABLED: "true", TOOLS_GATEWAY_CLIENT_ID: "web",
+      TOOLS_GATEWAY_CLIENT_SECRET: "secret", TOOLS_GATEWAY_OAUTH_SCOPE: "openid mcp" })).toThrow(/separate MCP/);
+  });
+
   it("rejects an issuer outside the configured tenant boundary", () => {
     expect(() => loadOAuthConfig({
       SSO_ENABLED: "true",
@@ -53,7 +58,7 @@ describe("OAuth configuration", () => {
     expect(url.searchParams.has("tenant")).toBe(false);
   });
 
-  it("makes a delegated IAM access token available only while it is unexpired", async () => {
+  it("never offers even an unexpired legacy web token for delegation", async () => {
     const config = loadOAuthConfig({
       SSO_ENABLED: "true",
       TOOLS_GATEWAY_CLIENT_ID: "tools-gateway",
@@ -77,7 +82,6 @@ describe("OAuth configuration", () => {
       tenantId: "ten_9664c024babc4110",
       email: "user@example.com",
       userVersion: 2,
-      iamAccessToken: "delegated-user-jwt",
     });
   });
 });

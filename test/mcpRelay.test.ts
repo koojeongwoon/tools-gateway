@@ -148,7 +148,7 @@ async function fixture(management: boolean | "personal" = false) {
 }
 
 describe("SDK → Gateway → SDK HTTP relay", () => {
-  const manager = { userId: "operator", token: "operator-subject" };
+  const manager = { userId: "operator", mcpToken: async () => "operator-subject" };
   const signal = new AbortController().signal;
   it.each(["auto", "legacy"] as const)("discovers, publishes and revokes %s entries without static aliases", async mode => {
     const f = await fixture(true);
@@ -162,7 +162,7 @@ describe("SDK → Gateway → SDK HTTP relay", () => {
       const page = await f.catalog.inspect(manager, f.source.id, signal);
       expect(page.items).toHaveLength(4);
       expect(f.calls.filter(method => method === "resources/list")).toHaveLength(2);
-      expect(f.exchange).toHaveBeenCalledWith(manager.token, f.source.auth, expect.any(AbortSignal));
+      expect(f.exchange).toHaveBeenCalledWith("operator-subject", f.source.auth, expect.any(AbortSignal));
       const resource = page.items.find(item => item.name === "Guide")!;
       const prompt = page.items.find(item => item.name === "summary")!;
       const saved = await f.catalog.save(manager, page.id, page.version, [resource.key, prompt.key], signal);
@@ -193,7 +193,7 @@ describe("SDK → Gateway → SDK HTTP relay", () => {
   it("uses only fresh owner credentials and revalidates the personal endpoint without listing unrelated tools", async () => {
     const f = await fixture("personal");
     try {
-      const actor = { userId: "a", token: "never-send-to-personal" };
+      const actor = { userId: "a", mcpToken: vi.fn(async () => "never-send-to-personal") };
       const inspected = await f.catalog.inspect(actor, "personal-id", signal);
       expect(inspected.personal).toBe(true);
       expect(JSON.stringify(inspected)).not.toMatch(/own-credential|never-send|127.0.0.1/);
@@ -206,6 +206,7 @@ describe("SDK → Gateway → SDK HTTP relay", () => {
       expect((await client.getPrompt({ name: "kb.summary" })).messages).toHaveLength(1);
       expect(f.calls).not.toContain("tools/list");
       expect(f.exchange).not.toHaveBeenCalled();
+      expect(actor.mcpToken).not.toHaveBeenCalled();
       expect(f.validate).toHaveBeenCalledTimes(4);
       expect(f.custom.getDecryptedAuthValue).toHaveBeenCalledWith("a", "kb", "personal-id");
       f.validate.mockRejectedValue(new Error("private network"));

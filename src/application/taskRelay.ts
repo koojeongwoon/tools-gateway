@@ -1,3 +1,4 @@
+import { CatalogError } from "../domain/catalogPublication.js";
 import { createHash } from "node:crypto";
 import { isCallToolResult, ProtocolError, ProtocolErrorCode, type CallToolResult,
   type InputRequiredResult, type JsonSchemaType } from "@modelcontextprotocol/server";
@@ -22,6 +23,7 @@ export interface TaskActor {
   principal: AuthenticatedPrincipal;
   context: GatewayRequestContext;
   token: string | undefined;
+  webDelegation?(signal: AbortSignal): Promise<string | undefined>;
   verify(): Promise<AuthenticatedPrincipal>;
   signal: AbortSignal;
   log: RequestLogger;
@@ -155,7 +157,12 @@ export class TaskRelay {
     const { principal, discovery, grant } = current;
     const { access, grants } = discovery;
     const signal = AbortSignal.any([actor.signal, AbortSignal.timeout(30_000)]);
-    const view = await this.builder.build(principal, actor.log, actor.token,
+    let token = actor.token;
+    if (actor.webDelegation && this.config.upstreams.some(s => s.id === row.source && s.auth.mode === "gateway-delegation")) {
+      token = await actor.webDelegation(signal);
+      if (!token) throw new CatalogError(403, "mcp_required");
+    }
+    const view = await this.builder.build(principal, actor.log, token,
       access ? { access, grants, requestedTool: row.tool } : undefined,
       { onlySource: row.source, signal });
     try {
@@ -227,6 +234,7 @@ export class TaskRelay {
         return reply;
       } finally { await this.journal.release(row, observation); }
     } catch (error) {
+      if (actor.webDelegation && error instanceof CatalogError) throw error;
       if (error instanceof TaskBusy) throw unavailable();
       if (error instanceof InputRejected) {
         this.event(actor, "gateway.tasks", "tasks/" + action, id, "invalid_input_or_result", "FORBIDDEN");

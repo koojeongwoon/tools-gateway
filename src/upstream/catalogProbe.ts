@@ -1,11 +1,14 @@
+import { IamDelegationError } from "../auth/iamDelegationClient.js";
 import type { CatalogActor, CatalogProbe, Scan, ScanStatus } from "../application/catalogManagement.js";
 import { authorizationHeaders, type CustomUpstreamSource, type DelegationClient } from "../application/requestToolRegistryBuilder.js";
-import type { CatalogServer } from "../domain/catalogPublication.js";
+import { CatalogError, type CatalogServer } from "../domain/catalogPublication.js";
 import { validateSafeEndpointUrl } from "../policy/urlValidator.js";
 import { CatalogLimit } from "./catalogLimits.js";
 import { RemoteMcpConnection } from "./remoteMcpConnection.js";
 
 function failure(error: unknown): ScanStatus {
+  if (error instanceof CatalogError && error.reason === "mcp_busy") return "busy";
+  if (error instanceof IamDelegationError && [400, 401, 403].includes(error.status)) return "denied";
   return error instanceof CatalogLimit ? "limit" : "unavailable";
 }
 
@@ -27,8 +30,10 @@ export class RemoteCatalogProbe implements CatalogProbe {
       if (!credentials) throw new Error("Unknown personal source");
       headers = authorizationHeaders(credentials);
     } else if (upstream.auth.mode === "gateway-delegation") {
-      if (!actor.token || !this.delegation) return;
-      const token = await this.delegation.exchange(actor.token, upstream.auth, signal);
+      if (!this.delegation) throw new Error("Delegation is not configured");
+      const subject = await actor.mcpToken?.(signal);
+      if (!subject) return;
+      const token = await this.delegation.exchange(subject, upstream.auth, signal);
       headers.Authorization = "Bearer " + token;
     }
     return RemoteMcpConnection.connect(upstream, headers, undefined, signal, true);

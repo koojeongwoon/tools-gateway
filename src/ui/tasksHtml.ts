@@ -1,3 +1,5 @@
+import { CONNECTION_HTML, CONNECTION_SCRIPT, CONNECTION_STYLE } from "./webMcpConnection.js";
+
 export const TASKS_HTML = String.raw`<!doctype html>
 <html lang="ko">
 <head>
@@ -32,7 +34,7 @@ strong {display:block;min-width:0;font-weight:600}
 .state {font-weight:600;font-size:14px;min-width:75px;white-space:nowrap;color:var(--muted)}
 [data-status="completed"],[data-status="ok"] {color:var(--mint)}
 [data-status="working"] {color:var(--blue)}
-[data-status="input_required"],[data-status="failed"],[data-status="unavailable"],[data-status="limit"] {color:var(--warn)}
+[data-status="input_required"],[data-status="failed"],[data-status="unavailable"],[data-status="denied"],[data-status="login"],[data-status="limit"] {color:var(--warn)}
 button,select {font:inherit;font-size:14px;min-height:38px;color:var(--text);border:1px solid #425269;border-radius:8px;padding:6px 12px;background:#1d2633;cursor:pointer}
 button:hover,select:hover {border-color:var(--blue)}
 button:disabled {opacity:.55;cursor:default}
@@ -55,6 +57,7 @@ dialog form {margin-top:24px;justify-content:flex-end}
   .actions:empty {display:none}
   button,select {min-height:42px;padding:7px 10px}
 }
+${CONNECTION_STYLE}
 </style>
 </head>
 <body>
@@ -63,6 +66,7 @@ dialog form {margin-top:24px;justify-content:flex-end}
 <h1>MCP 작업 관리</h1>
 <p>내 작업의 진행 상태를 확인하고 서버별로 Tasks 사용을 관리합니다.</p>
 <div id="notice" role="status" aria-live="polite"></div>
+${CONNECTION_HTML}
 <section aria-labelledby="my">
 <header><h2 id="my">내 작업</h2><div class="actions">
 <select id="filter" aria-label="작업 상태 필터"><option value="all">전체 상태</option><option value="active">진행 중</option><option value="input_required">입력 대기</option><option value="ended">종료</option></select>
@@ -82,6 +86,8 @@ dialog form {margin-top:24px;justify-content:flex-end}
 </dialog>
 <script>
 'use strict';
+${CONNECTION_SCRIPT}
+const connection=mcpConnection('/tasks');
 const byId=id=>document.getElementById(id);
 const make=(tag,cls,text)=>{
   const el=document.createElement(tag);
@@ -91,7 +97,7 @@ const make=(tag,cls,text)=>{
 };
 const notice=message=>byId('notice').textContent=message;
 const statuses={working:'처리 중',input_required:'입력 대기',completed:'처리 완료',cancelled:'취소됨',failed:'실패'};
-const support={ok:'지원',unsupported:'미지원',unavailable:'연결 확인 필요',login:'다시 로그인',limit:'응답 한도 초과'};
+const support={ok:'지원',unsupported:'미지원',unavailable:'연결 확인 필요',login:'MCP 연결 필요',denied:'위임 권한 확인 필요',busy:'연결 처리 중',limit:'응답 한도 초과'};
 const active=row=>row.status==='working'||row.status==='input_required';
 const time=value=>new Date(value).toLocaleString('ko-KR',{month:'numeric',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false});
 async function api(action,fields={}) {
@@ -102,7 +108,8 @@ async function api(action,fields={}) {
   return data;
 }
 function error(e){
-  const labels={unauthorized:'로그인 세션이 만료되었습니다. 대시보드에서 다시 로그인해 주세요.',
+  if(e.message==='mcp_required')connection.required();
+  const labels={mcp_required:'MCP를 연결한 뒤 다시 시도해 주세요.',mcp_busy:'MCP 연결 처리 중입니다. 잠시 후 다시 시도해 주세요.',unauthorized:'로그인 세션이 만료되었습니다. 대시보드에서 다시 로그인해 주세요.',
     version_conflict:'서버 설정이 변경됐습니다. 다시 탐색한 뒤 시도해 주세요.',
     task_unavailable:'만료된 작업이거나 현재 권한으로 접근할 수 없습니다.'};
   notice(labels[e.message]||'요청을 처리할 수 없습니다. 잠시 후 다시 시도해 주세요.');
@@ -165,7 +172,11 @@ async function load(){rows=(await api('taskHistory')).history;render()}
 async function scan(){
   const panel=byId('policy'),list=byId('servers');
   let items;
-  try{items=(await api('taskSettings')).servers}catch(e){if(e.message==='managed_account')return;throw e}
+  try{
+    const result=await api('taskSettings');
+    items=result.servers;
+    connection.init(result.mcp);
+  }catch(e){if(e.message==='managed_account')return;throw e}
   panel.hidden=!items.length;
   list.replaceChildren();
   const pending=items.map(s=>{
@@ -190,12 +201,14 @@ async function scan(){
       state.textContent='확인 중';
       try{
         const value=(await api('probeTasks',{id:s.id})).support;
+        if(value==='login') connection.required();
         state.dataset.status=value;state.textContent=support[value];
       }catch(e){state.textContent='다시 확인 필요'}
     };
   });
   for(const inspect of pending) await inspect();
 }
+window.addEventListener('pageshow', e=>{if(e.persisted) location.reload()});
 byId('filter').onchange=render;
 run(byId('reload'),load);run(byId('scan'),scan);
 byId('reload').click();byId('scan').click();
