@@ -9,7 +9,6 @@ import { List, ListItem } from "@astryxdesign/core/List";
 import { Collapsible, CollapsibleGroup } from "@astryxdesign/core/Collapsible";
 import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
 import { Banner } from "@astryxdesign/core/Banner";
-import { AlertDialog } from "@astryxdesign/core/AlertDialog";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
 import {
@@ -21,7 +20,6 @@ import {
   EyeIcon,
   EyeSlashIcon,
   ServerStackIcon,
-  LinkIcon,
   GlobeAsiaAustraliaIcon,
   TableCellsIcon,
   ArrowLeftIcon,
@@ -41,6 +39,9 @@ import {
 } from "../domain/gatewayPermissions";
 import { api, useData, type PageProps } from "./api";
 import { Detail, Loading, PageFrame, Pick, Pending, Review, opt } from "./parts";
+import { McpConnection } from "./mcp";
+
+const inventoryRequest = {};
 
 const kinds = {
   personal: "개인 서버",
@@ -77,7 +78,7 @@ function ToolTitle({ tool }: { tool: ToolChoice }) {
 }
 const key = (id: string, name: string) => id + ":" + name;
 export function Tools(props: PageProps) {
-  const state = useData<ToolView>("access/tools");
+  const state = useData<ToolView>("access/tools", false, inventoryRequest);
   return state.data ? <ToolEditor {...props} data={state.data} /> : <Loading {...state} />;
 }
 function ToolEditor({
@@ -106,7 +107,6 @@ function ToolEditor({
   const [changes, set] = useState(new Map<string, GrantChange>());
   const [folded, fold] = useState<Record<string, string[]>>({});
   const [review, showReview] = useState(false);
-  const [disconnect, confirmDisconnect] = useState(false);
   const [comparing, compare] = useState(false);
   const [start, offset] = useState(0);
   const [test, report] = useState("");
@@ -458,13 +458,7 @@ function ToolEditor({
               />
             )}
             {connection === "connected" && (
-              <Button
-                variant="ghost"
-                size="sm"
-                label="웹 MCP 연결 해제"
-                isDisabled={busy || !!changes.size}
-                onClick={() => confirmDisconnect(true)}
-              />
+              <McpConnection mode={connection} destination="/" busy={busy || !!changes.size} run={run} />
             )}
             {groups.length > 1 && (
               <Button
@@ -487,20 +481,7 @@ function ToolEditor({
               status="info"
               title="위임 서버를 보려면 MCP 연결이 필요합니다."
               endContent={
-                <Button
-                  label="MCP 연결"
-                  isDisabled={busy || !!changes.size}
-                  icon={<Icon icon={LinkIcon} />}
-                  onClick={() =>
-                    run(async () => {
-                      const result = await api<{ authorizationUrl: string }>("catalog", "POST", {
-                        action: "connectMcp",
-                        destination: "/",
-                      });
-                      location.assign(result.authorizationUrl);
-                    })
-                  }
-                />
+                <McpConnection mode={connection} destination="/" busy={busy || !!changes.size} run={run} />
               }
             />
           )}
@@ -527,19 +508,6 @@ function ToolEditor({
         )
       }
     >
-      <AlertDialog
-        isOpen={disconnect}
-        onOpenChange={confirmDisconnect}
-        title="웹 콘솔의 MCP 연결을 해제할까요?"
-        description="이 세션에서 위임 서버의 도구와 공개 설정을 확인하려면 다시 연결해야 합니다. 클라이언트에 저장된 도구 권한은 유지됩니다."
-        actionLabel="연결 해제"
-        cancelLabel="취소"
-        onAction={() =>
-          run(async () => {
-            await api("catalog", "POST", { action: "disconnectMcp" });
-          }, "웹 콘솔의 MCP 연결을 해제했습니다.")
-        }
-      />
       {needle && !groups.length && (
         <EmptyState title="검색 결과가 없습니다." description="서버 이름 또는 도구 이름을 확인하세요." />
       )}

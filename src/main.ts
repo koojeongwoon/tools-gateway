@@ -250,7 +250,6 @@ if (oauthConfig) {
     actor,
   );
   registerCatalogRoutes(app, {
-    access: request => actor(request).context.grants,
     ...(delegation && { delegation }),
     tasks: new TaskManagement(config, tasks, inputSettings, probe,
       async id => (await apiKeys.permissions(id)) as { tools: string[]; customToolPatterns: string[] }),

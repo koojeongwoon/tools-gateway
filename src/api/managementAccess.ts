@@ -123,7 +123,7 @@ export async function resolveActor(options: AccessOptions, cookie: string | unde
   };
 }
 
-// The same effective matrix protects the React console, legacy feature pages and their direct APIs.
+// The same effective matrix protects direct console URLs and their APIs.
 // Device-signed endpoints and the OAuth-protected /mcp endpoint use independent verifiers.
 export function registerManagementAccess(app: FastifyInstance, options: AccessOptions) {
   const actors = new WeakMap<FastifyRequest, Actor>();

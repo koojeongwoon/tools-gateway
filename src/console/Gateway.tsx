@@ -46,6 +46,10 @@ import { Roles } from "./Roles";
 import { Clients } from "./Clients";
 import { Resources, Activity } from "./Resources";
 import { Devices } from "./Devices";
+import { Catalog } from "./Catalog";
+import { Elicitation } from "./Elicitation";
+import { Tasks } from "./Tasks";
+import { Enterprise } from "./Enterprise";
 
 const icons: Record<Menu, ComponentProps<typeof Icon>["icon"]> = {
   tools: ShieldCheckIcon,
@@ -78,6 +82,20 @@ const pages: Partial<Record<Menu, string>> = {
   enterprise: "/enterprise",
 };
 
+function currentMenu(visible: Menu[]) {
+  // /catalog#<server> is a deep link. Its fragment is never a menu name.
+  return (
+    visible.find((m) =>
+      pages[m] ? location.pathname === pages[m] : location.pathname === "/" && location.hash === "#" + m,
+    ) ?? visible[0]
+  );
+}
+function pageUrl(menu: Menu, server?: string) {
+  const path = pages[menu] ?? "/#" + menu;
+  return menu === "catalog" && server ? path + "#" + encodeURIComponent(server) : path;
+}
+type Destination = Menu | "logout" | "reload";
+
 export default function Gateway() {
   const state = useData<AccessContext>("access");
   const [role, setRole] = useState<Role>("personal");
@@ -97,14 +115,13 @@ function Console({
   setRole(role: Role): void;
 }) {
   const visible = menus.filter((m) => can(actor.grants, m));
-  const [page, open] = useState<Menu | undefined>(
-    () => visible.find((m) => !pages[m] && location.hash === "#" + m) ?? visible.find((m) => !pages[m]),
-  );
+  const [page, open] = useState<Menu | undefined>(() => currentMenu(visible));
+  const currentUrl = useRef(location.pathname + location.hash);
   const [focus, selectClient] = useState("");
   const [revision, update] = useState(0);
   const [notice, flash] = useState<{ error: boolean; text: string }>();
   const [dirty, change] = useState(false);
-  const [pending, confirm] = useState<Menu | "logout" | "reload">();
+  const [pending, confirm] = useState<{ menu: Destination; server?: string }>();
   const [busy, setBusy] = useState(false);
   const writing = useRef(false);
   const compact = useMediaQuery("(max-width: 56em)");
@@ -117,11 +134,34 @@ function Console({
         text:
           result === "cancelled"
             ? "웹 MCP 연결을 취소했습니다."
-            : "웹 MCP 연결에 실패했습니다. 도구 실행 권한에서 다시 연결하세요.",
+            : result === "expired"
+              ? "연결 요청이 만료됐습니다. MCP를 다시 연결하세요."
+              : "웹 MCP 연결에 실패했습니다. 로그인한 계정과 같은 계정으로 다시 연결하세요.",
       });
-      history.replaceState(null, "", "/" + location.hash);
+      history.replaceState(null, "", location.pathname + location.hash);
     }
+    const restore = (event: PageTransitionEvent) => {
+      if (event.persisted) location.reload();
+    };
+    window.addEventListener("pageshow", restore);
+    return () => window.removeEventListener("pageshow", restore);
   }, []);
+  useEffect(() => {
+    document.title = page ? labels[page] + " · Tools Gateway" : "Tools Gateway";
+    function back() {
+      const target = currentMenu(visible);
+      if (!target || currentUrl.current === location.pathname + location.hash) return;
+      if (dirty || busy) {
+        const server = target === "catalog" ? location.hash.slice(1) : undefined;
+        history.pushState(null, "", currentUrl.current);
+        if (!busy) confirm({ menu: target, server });
+        return;
+      }
+      activate(target);
+    }
+    window.addEventListener("popstate", back);
+    return () => window.removeEventListener("popstate", back);
+  }, [actor, page, dirty, busy]);
   useEffect(() => {
     if (!dirty) return;
     const warn = (event: BeforeUnloadEvent) => event.preventDefault();
@@ -133,17 +173,16 @@ function Console({
     const timer = window.setTimeout(() => flash(undefined), 4200);
     return () => window.clearTimeout(timer);
   }, [notice]);
-  function show(menu: Menu) {
-    if (!visible.includes(menu)) return;
-    const destination = pages[menu];
-    if (destination) {
-      location.assign(destination);
-      return;
-    }
-    history.replaceState(null, "", "/#" + menu);
+  function activate(menu: Menu) {
+    currentUrl.current = location.pathname + location.hash;
     open(menu);
     flash(undefined);
     update((n) => n + 1);
+  }
+  function show(menu: Menu, server?: string) {
+    if (!visible.includes(menu)) return;
+    history.pushState(null, "", pageUrl(menu, server));
+    activate(menu);
   }
   const run: PageProps["run"] = async (operation, success, menu) => {
     if (writing.current) return;
@@ -167,10 +206,18 @@ function Console({
       setBusy(false);
     }
   };
-  function move(menu: NonNullable<typeof pending>, discard = false) {
-    if (busy || menu === page) return;
+  function move(menu: Destination, server?: string, discard = false) {
+    if (busy) return;
+    if (menu === page && !discard) {
+      // Switching servers keeps all per-server drafts in the mounted catalog.
+      if (menu === "catalog" && server) {
+        currentUrl.current = pageUrl(menu, server);
+        history.replaceState(null, "", currentUrl.current);
+      }
+      return;
+    }
     if (dirty && !discard) {
-      confirm(menu);
+      confirm({ menu, server });
       return;
     }
     confirm(undefined);
@@ -186,7 +233,7 @@ function Console({
       });
       return;
     }
-    show(menu);
+    show(menu, server);
   }
   const props: PageProps = {
     actor,
@@ -206,6 +253,14 @@ function Console({
         return <Roles {...props} target={role} choose={setRole} />;
       case "clients":
         return <Clients {...props} />;
+      case "catalog":
+        return <Catalog {...props} />;
+      case "elicitation":
+        return <Elicitation {...props} />;
+      case "tasks":
+        return <Tasks {...props} />;
+      case "enterprise":
+        return <Enterprise />;
       case "keys":
       case "servers":
       case "permissions":
@@ -331,7 +386,7 @@ function Console({
         actionLabel="버리고 이동"
         cancelLabel="계속 편집"
         onAction={() => {
-          if (pending) move(pending, true);
+          if (pending) move(pending.menu, pending.server, true);
         }}
         onOpenChange={(open) => {
           if (!open) confirm(undefined);

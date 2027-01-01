@@ -196,7 +196,21 @@ export async function accessFixture(connectionString: string, webOrigin = origin
         .setIssuedAt()
         .setExpirationTime("10m")
         .sign(privateKey);
-    return { app, pool, store, users, invocations, close, token, logger, config };
+    return {
+      app,
+      pool,
+      store,
+      users,
+      invocations,
+      close,
+      token,
+      logger,
+      config,
+      tenant,
+      builder,
+      apiKeys,
+      resolveSession,
+    };
   } catch (error) {
     await close();
     throw error;

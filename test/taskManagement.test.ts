@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import Fastify from "fastify";
 import { describe, expect, it, vi } from "vitest";
 import { registerCatalogRoutes } from "../src/api/catalogRoutes.js";
+import { CONSOLE_HTML } from "../src/ui/consoleHtml.js";
 import { TaskManagement } from "../src/application/taskManagement.js";
 import type { TaskRelay } from "../src/application/taskRelay.js";
 import type { GatewayConfig } from "../src/config/upstreamConfig.js";
@@ -47,7 +48,7 @@ describe("task dashboard", () => {
     try {
       expect((await app.inject("/tasks")).statusCode).toBe(302);
       const page = await app.inject({ url: "/tasks", headers });
-      expect(page.body).toContain("서버별 Tasks 허용");
+      expect(page.body).toBe(CONSOLE_HTML);
       expect(page.body).not.toMatch(/innerHTML|private-session/);
       expect(page.headers["cache-control"]).toBe("no-store");
       const command = { action: "taskControl", operation: "cancel", id: f.id };
