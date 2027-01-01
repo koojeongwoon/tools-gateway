@@ -11,6 +11,7 @@ export const isTerminal = (status: Task["status"]) =>
 
 export interface TaskTarget {
   owner: string;
+  oauthClientId?: string | null | undefined;
   source: string;
   prefix: string;
   tool: string;

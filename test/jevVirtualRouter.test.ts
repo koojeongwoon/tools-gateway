@@ -119,6 +119,38 @@ describe("JevVirtualRouter", () => {
     expect(passedState.candidates[0].description.length).toBeLessThanOrEqual(500);
   });
 
+  it("keeps tools requiring direct approval out of smart dispatch and rechecks both calls", async () => {
+    const callTool = vi.fn(async (): Promise<CallToolResult> => ({ content: [] }));
+    const registry = new ToolRegistry([{
+      id: "test", toolPrefix: "test", callTool, close: async () => {},
+      listTools: async () => ["read", "write"].map(name => ({ name, inputSchema: { type: "object" as const } })),
+    }]);
+    await registry.refresh();
+    const router = new JevVirtualRouter(new JevClient(loadJevConfig({ JEV_API_KEY: "dummy" })));
+    const route = vi.spyOn(router, "route")
+      .mockResolvedValueOnce({ selectedTool: "test.write", confidence: 1 })
+      .mockResolvedValueOnce({ selectedTool: "test.read", confidence: 1 });
+    const gate = { needsApproval: (name: string) => name === "test.write", approve: vi.fn(), check: vi.fn() };
+    const policy = new ToolPolicy({ default: "deny", allow: ["test.*", "gateway.smart_dispatch"], deny: [] });
+    const server = createGatewayServer(registry, policy, undefined, undefined, undefined, undefined, router, [],
+      { clientGate: gate });
+    const client = new Client({ name: "caller", version: "1" });
+    const [a,b] = InMemoryTransport.createLinkedPair();
+    try {
+      await Promise.all([server.connect(b), client.connect(a)]);
+      const dispatch = () => client.callTool({ name: "gateway.smart_dispatch", arguments: { intent: "test", parameters: {} } });
+      expect((await dispatch()).isError).toBe(true);
+      expect(route.mock.calls[0]?.[1].map(t => t.publicName)).toEqual(["test.read"]);
+      expect(callTool).not.toHaveBeenCalled();
+      await dispatch();
+      expect(callTool).toHaveBeenCalledTimes(1);
+      expect(gate.check.mock.calls).toEqual([["gateway.smart_dispatch"], ["gateway.smart_dispatch"], ["test.read"]]);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it.each([
     { source: "route-map", omitDescriptions: false },
     { source: "registry", omitDescriptions: false },

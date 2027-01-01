@@ -154,7 +154,7 @@ function render(){
     else title.replaceChildren(name);
     state.dataset.status=row.status;
     state.textContent=statuses[row.status]+(row.progress!=null?' '+row.progress+'%':'');
-    if(!active(row)) continue;
+    if(!active(row)||document.documentElement.dataset.readonly) continue;
     const check=make('button','','상태 확인'),stop=make('button','danger','취소');
     async function refresh(){
       await api('taskControl',{operation:'refresh',id:row.id});
@@ -190,6 +190,7 @@ async function scan(){
       toggle.setAttribute('aria-checked',String(s.tasks));
     }
     reflect();
+    toggle.disabled=!!document.documentElement.dataset.readonly;
     buttons.append(run(toggle,async()=>{
       if(s.tasks&&!await confirmAction('Tasks 사용을 끌까요?',s.prefix+' 서버에서 진행 중인 작업도 조회하거나 취소할 수 없게 됩니다.','사용 끄기')) return;
       const saved=await api('saveTasks',{id:s.id,version:s.version,enabled:!s.tasks});

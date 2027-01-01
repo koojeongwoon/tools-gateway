@@ -4,6 +4,7 @@ import type { CatalogReader } from "./catalogManagement.js";
 import { visibleCatalog, type Binding, type Catalog } from "../domain/catalog.js";
 import { currentGrants, enterpriseAccess } from "../domain/enterpriseAccess.js";
 import { ToolAccessPolicy } from "../domain/toolAccessPolicy.js";
+import { executionMode } from "../domain/clientPolicy.js";
 import { CatalogListing } from "./catalogService.js";
 import { snapshot, type ChangeFilter } from "./catalogSubscriptions.js";
 import type { RequestLogger, RequestToolRegistryBuilder } from "./requestToolRegistryBuilder.js";
@@ -62,7 +63,8 @@ export class GatewayDiscovery {
         ],
       },
       principal: this.principal,
-      restriction: this.access?.allows,
+      restriction: name => (!this.access || this.access.allows(name)) &&
+        executionMode(this.principal, name) !== "deny",
     });
   }
 
@@ -92,7 +94,7 @@ export class GatewayDiscovery {
     if (!filter.toolsListChanged && !sources.size) return {};
     const view = await this.ports.requestToolRegistryBuilder.build(user, logger, token,
       current.access ? { access: current.access, grants: current.grants } : undefined,
-      { signal, refresh: true, ...(!filter.toolsListChanged && { catalogSources: sources }) });
+      { signal, refresh: true, ...(filter.toolsListChanged ? { additionalCatalogSources: sources } : { catalogSources: sources }) });
     try {
       return await snapshot(view, current.policy(view.activeCustomPrefixes),
         new CatalogListing(view.registry, current.catalog), filter, signal);

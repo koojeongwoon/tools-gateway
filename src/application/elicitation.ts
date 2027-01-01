@@ -28,12 +28,13 @@ const hash = (data: unknown) => createHash("sha256").update(JSON.stringify(data)
 const secrets = new OutboundSecretLeakGuard();
 
 function grants(p: AuthenticatedPrincipal) {
-  return hash([p.userId, p.apiKeyId, p.systemRole, p.scopes.toSorted(), p.toolPatterns.toSorted()]);
+  return hash([p.userId, p.apiKeyId, p.oauthClientId, p.clientPolicy?.revision,
+    p.systemRole, p.scopes.toSorted(), p.toolPatterns.toSorted()]);
 }
 
 // Canonicalize the original argument object only for interactive calls. Do not
 // copy, sort or retain arbitrary uploads in a pending transaction.
-function argumentDigest(args: Record<string, unknown>) {
+export function argumentDigest(args: Record<string, unknown>) {
   const digest = createHash("sha256");
   let budget = 256 * 1024;
   let nodes = 0;
@@ -80,6 +81,7 @@ export class ElicitationRelay {
       const log = (event: ElicitationDecision["decision"], round: number, mode?: ElicitationDecision["mode"]) => {
         void this.audit.log({
           userId, requestId: actor.context.requestId, apiKeyId: actor.principal.apiKeyId, toolName: target.name,
+          oauthClientId: actor.principal.oauthClientId,
           enterprise: actor.context.enterprise, status: event === "blocked" ? "FORBIDDEN" : "SUCCESS",
           statusCode: event === "blocked" ? 403 : event === "requested" ? 202 : 200, durationMs: 0,
           elicitation: { decision: event, round, mode, method: target.method },

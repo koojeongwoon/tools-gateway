@@ -1,4 +1,9 @@
 import { WebMcpDelegation } from "./application/webMcpDelegation.js";
+import { AccessInventory } from "./application/accessInventory.js";
+import { ClientToolAccess } from "./application/clientToolAccess.js";
+import { GatewayAccessStore } from "./database/gatewayAccessStore.js";
+import { registerManagementAccess } from "./api/managementAccess.js";
+import { registerAccessRoutes } from "./api/accessRoutes.js";
 import { WebMcpAuthorization, webMcpConfig } from "./auth/webMcpAuthorization.js";
 import { RedisWebGrants } from "./auth/redisWebGrants.js";
 import { registerJobRoutes } from "./daemonManagement/jobs/routes.js";
@@ -171,10 +176,14 @@ const inputSettings = new ElicitationSettings(config, lifecycleConfig.tenantId,
 const journal = new PostgresTaskJournal(databasePool, lifecycleConfig.tenantId,
   new EnvelopeCrypto("mcp-tasks-v1:" + masterSecret));
 const tasks = new TaskRelay(config, requestToolRegistryBuilder, inputSettings, journal, auditLogger);
+const accessStore = new GatewayAccessStore(databasePool, lifecycleConfig.tenantId);
+const clientAccess = new ClientToolAccess(config, accessStore, customUpstreamService, masterSecret);
+const jevConfig = loadJevConfig();
 // A single bounded sweep, independent of the number of live tasks.
 let sweep: Promise<void> | undefined;
 const sweepTimer = setInterval(() => {
-  sweep ??= journal.prune().catch(() => app.log.warn("MCP task cleanup unavailable"))
+  sweep ??= Promise.all([journal.prune(), accessStore.prune()]).then(() => {})
+    .catch(() => app.log.warn("MCP task or approval cleanup unavailable"))
     .finally(() => { sweep = undefined; });
 }, 30_000).unref();
 app.addHook("preClose", async () => { clearInterval(sweepTimer); await sweep; });
@@ -208,6 +217,29 @@ if (oauthConfig) {
   }
   const sessionStore = new OAuthSessionStore(redis, oauthConfig);
   const apiKeys = new ApiKeyService(databasePool, keyVerifier);
+  const webClient = webMcpConfig(oauthConfig, lifecycleConfig);
+  const delegation = delegationClient && webClient ? new WebMcpDelegation(
+    new RedisWebGrants(redis, new EnvelopeCrypto("web-mcp-grant-v1:" + masterSecret)),
+    new WebMcpAuthorization(webClient, oauthVerifier),
+  ) : undefined;
+  // Organization reads can use the existing IAM reader without enabling the device report routes.
+  const readerConfig = managementConfig ?? (config.enterprisePolicy && process.env.DAEMON_DEVICE_READER_SECRET ? {
+    issuer: oauthConfig.issuer, tenant: oauthConfig.tenantId, readerClient: "tools-gateway-device-reader",
+    readerSecret: process.env.DAEMON_DEVICE_READER_SECRET,
+  } : undefined);
+  const onlineReader = readerConfig ? new IamDeviceReader(readerConfig, undefined, undefined, 0) : undefined;
+  const authority = onlineReader ? { authority: (subject: string, org: string) =>
+    onlineReader.authority(subject, org, oauthConfig.clientId) } : undefined;
+  const actor = registerManagementAccess(app, {
+    store: accessStore, config, tenant: oauthConfig.tenantId, origin: new URL(oauthConfig.redirectUri).origin,
+    service: oauthConfig.clientId, resolveSession: id => sessionStore.resolve(id),
+    userId: session => apiKeys.ensureLocalUser(session), authority,
+    devices: !!managementConfig, jobs: !!(managementConfig && process.env.DAEMON_JOBS_SIGNING_KEY_FILE),
+  });
+  registerAccessRoutes(app, { store: accessStore, actor,
+    inventory: new AccessInventory({ config, registry, builder: requestToolRegistryBuilder, custom: customUpstreamService,
+      grants: async id => (await apiKeys.permissions(id)) as { tools: string[] },
+      delegation, smartDispatch: jevConfig.routerEnabled }) });
   registerManagementRoutes(
     app,
     sessionStore,
@@ -215,30 +247,22 @@ if (oauthConfig) {
     customUpstreamService,
     () => registry.list().map((tool) => tool.publicName),
     config,
+    actor,
   );
-  const webClient = webMcpConfig(oauthConfig, lifecycleConfig);
   registerCatalogRoutes(app, {
-    ...(delegationClient && webClient && { delegation: new WebMcpDelegation(
-      new RedisWebGrants(redis, new EnvelopeCrypto("web-mcp-grant-v1:" + masterSecret)),
-      new WebMcpAuthorization(webClient, oauthVerifier),
-    ) }),
+    access: request => actor(request).context.grants,
+    ...(delegation && { delegation }),
     tasks: new TaskManagement(config, tasks, inputSettings, probe,
       async id => (await apiKeys.permissions(id)) as { tools: string[]; customToolPatterns: string[] }),
     catalog, elicitation: inputSettings, tenant: oauthConfig.tenantId, origin: new URL(oauthConfig.redirectUri).origin,
     resolveSession: id => sessionStore.resolve(id), userId: session => apiKeys.ensureLocalUser(session),
   });
-  // Organization reads can use the existing IAM reader without enabling the device report routes.
-  const readerConfig = managementConfig ?? (config.enterprisePolicy && process.env.DAEMON_DEVICE_READER_SECRET ? {
-    issuer: oauthConfig.issuer, tenant: oauthConfig.tenantId, readerClient: "tools-gateway-device-reader",
-    readerSecret: process.env.DAEMON_DEVICE_READER_SECRET,
-  } : undefined);
-  const onlineReader = readerConfig ? new IamDeviceReader(readerConfig, undefined, undefined, 0) : undefined;
   registerEnterpriseRoutes(app, {
     config, tenant: oauthConfig.tenantId, issuer: oauthConfig.issuer, origin: new URL(oauthConfig.redirectUri).origin,
     resolveSession: id => sessionStore.resolve(id), userId: session => apiKeys.ensureLocalUser(session),
     grants: async id => (await apiKeys.permissions(id) as { tools: string[] }).tools,
     reader: new EnterpriseReader(databasePool),
-    authority: onlineReader ? { authority: (subject, org) => onlineReader.authority(subject, org, oauthConfig.clientId) } : undefined,
+    authority,
   });
   if (managementConfig) {
     const store = new PostgresManagementStore(databasePool);
@@ -261,7 +285,6 @@ app.get("/readyz", async () => ({
 }));
 
 const mcpOAuthConfig = lifecycleConfig;
-const jevConfig = loadJevConfig();
 const jevClient = new JevClient(jevConfig);
 const jevGuardrail = jevConfig.guardrailEnabled
   ? new JevGuardrail(jevClient, {
@@ -278,6 +301,7 @@ const jevVirtualRouter = jevConfig.routerEnabled
 
 registerMcpRoutes(app, {
   config,
+  clientAccess,
   oauthConfig: mcpOAuthConfig,
   oauthVerifier,
   catalogReader: catalog,

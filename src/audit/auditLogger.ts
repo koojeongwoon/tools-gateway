@@ -17,6 +17,7 @@ export interface ElicitationDecision {
 }
 
 export interface ToolAuditLogEntry {
+  oauthClientId?: string | undefined;
   elicitation?: ElicitationDecision | undefined;
   enterprise?: EnterpriseDecision | undefined;
   requestId?: string | undefined;
@@ -118,9 +119,7 @@ export class AuditLogger {
 
       for (const entry of toProcess) {
         const maskedArgs = entry.arguments ? maskSensitiveArguments(entry.arguments) : null;
-        valueRows.push(
-          `($${paramIndex}, $${paramIndex + 1}, $${paramIndex + 2}, $${paramIndex + 3}, $${paramIndex + 4}, $${paramIndex + 5}, $${paramIndex + 6}, $${paramIndex + 7}, $${paramIndex + 8}, $${paramIndex + 9}, $${paramIndex + 10}, $${paramIndex + 11}, $${paramIndex + 12}, $${paramIndex + 13}, $${paramIndex + 14}, $${paramIndex + 15}, $${paramIndex + 16})`,
-        );
+        valueRows.push("(" + Array.from({ length: 18 }, () => "$" + paramIndex++).join(", ") + ")");
         values.push(
           entry.requestId ?? null,
           entry.userId,
@@ -139,15 +138,15 @@ export class AuditLogger {
           entry.userAgent ?? null,
           entry.enterprise ? JSON.stringify(entry.enterprise) : null,
           entry.elicitation ? JSON.stringify(entry.elicitation) : null,
+          entry.oauthClientId ?? null,
         );
-        paramIndex += 17;
       }
 
       await this.pool.query(
         `INSERT INTO tool_usage_logs (
           request_id, user_id, api_key_id, tool_name, status, status_code, duration_ms,
           request_bytes, response_bytes, input_tokens, output_tokens, credits_used, arguments,
-          ip_address, user_agent, enterprise_context, elicitation_context
+          ip_address, user_agent, enterprise_context, elicitation_context, oauth_client_id
         ) VALUES ${valueRows.join(", ")}`,
         values,
       );

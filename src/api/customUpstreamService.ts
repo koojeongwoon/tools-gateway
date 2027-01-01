@@ -104,6 +104,15 @@ export class CustomUpstreamService {
     return result.rows;
   }
 
+  // A display-only edit must not invalidate connection-bound consent.
+  async describe(userId: string, upstreamId: string, description: string): Promise<boolean> {
+    const result = await this.pool.query(
+      "UPDATE user_mcp_upstreams SET description=$3 WHERE id=$1 AND user_id=$2",
+      [upstreamId, userId, description || null],
+    );
+    return !!result.rowCount;
+  }
+
   async delete(userId: string, upstreamId: string): Promise<boolean> {
     const result = await this.pool.query(
       "DELETE FROM user_mcp_upstreams WHERE id = $1 AND user_id = $2",

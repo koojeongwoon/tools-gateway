@@ -1,9 +1,9 @@
 import type { GatewayConfig } from "../config/upstreamConfig.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
-import { ApiKeyScopeError, type ApiKeyService } from "./apiKeyService.js";
+import type { ApiKeyService } from "./apiKeyService.js";
 import type { CustomUpstreamService } from "./customUpstreamService.js";
 import type { OAuthSessionStore, GatewaySession } from "../auth/oauthSession.js";
-import { DASHBOARD_HTML } from "../ui/dashboardHtml.js";
+import { CONSOLE_HTML, registerConsoleAssets } from "../ui/consoleHtml.js";
 import { registerGatewayResourceRoutes } from "./gatewayResourceRoutes.js";
 
 export function registerManagementRoutes(
@@ -13,7 +13,9 @@ export function registerManagementRoutes(
   upstreams: CustomUpstreamService,
   toolCatalog: () => readonly string[],
   config?: GatewayConfig,
+  authenticatedActor?: (request: FastifyRequest) => {userId: string},
 ): void {
+  registerConsoleAssets(app);
   // 메인 접속 시 비로그인 상태면 테넌트 SSO 로그인 화면으로 즉시 리다이렉트
   app.get("/", async (request, reply) => {
     const sessionId = cookieValue(request, "tg_session");
@@ -26,8 +28,8 @@ export function registerManagementRoutes(
       const { authorizationUrl } = await sessions.beginLogin();
       return reply.redirect(authorizationUrl);
     }
-    reply.type("text/html; charset=utf-8");
-    return reply.send(DASHBOARD_HTML);
+    reply.header("cache-control", "no-store").type("text/html; charset=utf-8");
+    return reply.send(CONSOLE_HTML);
   });
 
   app.get("/api/v1/auth/login", async (_request, reply) => {
@@ -82,7 +84,8 @@ export function registerManagementRoutes(
     upstreams,
     toolCatalog,
     config,
-    authenticatedUserId: (request) => authenticatedUserId(request, sessions, apiKeys),
+    authenticatedUserId: authenticatedActor ? async request => authenticatedActor(request).userId
+      : (request) => authenticatedUserId(request, sessions, apiKeys),
   });
 }
 

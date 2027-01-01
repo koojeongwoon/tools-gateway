@@ -79,7 +79,7 @@ describe("AuditLogger (In-Memory Queue Buffer, Traceability & Graceful Flush)", 
       expect(String(fallback.mock.calls[0]?.[1])).toContain('"decision":"requested"');
       release();
       await vi.waitFor(() => expect(mockPool.query).toHaveBeenCalledTimes(2));
-      expect(mockPool.query.mock.calls[1][1]).toHaveLength(34);
+      expect(mockPool.query.mock.calls[1][1]).toHaveLength(36); // Two entries including the OAuth client ID.
     } finally {
       release();
       logger.stop();

@@ -4,11 +4,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && pnpm build:console",
+    "build:console": "astryx theme build src/console/theme/gatewayTheme.ts && tsc -p src/console/tsconfig.json && esbuild src/console/main.tsx src/console/theme/gateway.css --entry-names=[name] --bundle --minify --target=es2022 --jsx=automatic --outdir=dist/console",
     "start": "node dist/src/main.js",
-    "dev": "tsx watch src/main.ts",
-    "test": "vitest run",
-    "test:watch": "vitest",
+    "dev": "pnpm build:console && tsx watch src/main.ts",
+    "test": "vitest run --exclude 'work/**'",
+    "test:watch": "vitest --exclude 'work/**'",
     "key:create-admin": "node dist/src/scripts/createAdminKey.js"
   },
   "engines": {
@@ -30,8 +31,18 @@
     "zod": "4.1.11"
   },
   "devDependencies": {
+    "@astryxdesign/cli": "0.7.36",
+    "@astryxdesign/core": "0.7.36",
+    "@astryxdesign/theme-neutral": "0.7.36",
+    "@heroicons/react": "2.2.0",
+    "@stylexjs/stylex": "0.19.2",
     "@types/node": "24.7.2",
     "@types/pg": "^8.23.1",
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.3",
+    "esbuild": "0.28.2",
+    "react": "19.2.8",
+    "react-dom": "19.2.8",
     "tsx": "4.20.6",
     "typescript": "5.9.3",
     "vitest": "3.2.4"
