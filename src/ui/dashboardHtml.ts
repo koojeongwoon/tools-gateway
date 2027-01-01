@@ -113,11 +113,13 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
       </section>
 
       <section class="card" id="catalog-panel" hidden>
-        <h2>MCP 리소스와 프롬프트</h2>
+        <h2>MCP 공개 및 사용자 입력 설정</h2>
         <p style="font-size:.85rem;color:#9caec3;margin-bottom:.8rem">
           연결된 서버의 Resources와 Prompts를 자동으로 탐색하고, MCP 클라이언트에 공개할 항목을 선택합니다.
         </p>
         <a style="color:var(--accent)" href="/catalog">MCP 공개 설정 열기 →</a>
+        <p style="margin:1.2rem 0 .5rem">서버가 도구 실행 중 요청하는 확인 폼과 외부 링크를 관리합니다.</p>
+        <a style="color:var(--accent)" href="/elicitation">사용자 입력 설정 열기 →</a>
       </section>
 
       <!-- Permissions / Available Tools -->

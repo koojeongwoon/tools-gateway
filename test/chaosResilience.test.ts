@@ -47,7 +47,7 @@ describe("Chaos Engineering & Downstream Resilience (TDD)", () => {
 
     const result = await resilient.callTool("unstable_exec", {});
     expect(recovered).toBe(true);
-    expect(result.content[0]).toEqual({ type: "text", text: "recovered successfully" });
+    expect(result).toMatchObject({ content: [{ type: "text", text: "recovered successfully" }] });
   });
 
   it("should handle partial degradation without crashing gateway process", async () => {
@@ -75,6 +75,6 @@ describe("Chaos Engineering & Downstream Resilience (TDD)", () => {
 
     await expect(resilient.callTool("degraded_tool", {})).rejects.toThrow("504 Gateway Timeout");
     const okRes = await resilient.callTool("degraded_tool", {});
-    expect(okRes.content[0]).toEqual({ type: "text", text: "success" });
+    expect(okRes).toMatchObject({ content: [{ type: "text", text: "success" }] });
   });
 });

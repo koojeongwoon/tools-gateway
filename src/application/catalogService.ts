@@ -1,6 +1,8 @@
 import type { GetPromptResult, Prompt, ReadResourceResult, Resource } from "@modelcontextprotocol/client";
 import type { Binding, Catalog } from "../domain/catalog.js";
 import { entryKey, type Kind } from "../domain/catalogPublication.js";
+import { isInputRequiredResult } from "@modelcontextprotocol/client";
+import type { Interactive } from "../domain/elicitation.js";
 import type { ToolInvocationContext } from "../domain/toolInvocationContext.js";
 import type { CatalogSource, Exchange } from "../domain/upstreamConnection.js";
 import { base64Size } from "../policy/attachmentEncoding.js";
@@ -92,7 +94,7 @@ export class CatalogService extends CatalogListing {
     super(directory, visible);
   }
 
-  async read(uri: string, ctx: Exchange): Promise<ReadResourceResult> {
+  async read(uri: string, ctx: Exchange): Promise<Interactive<ReadResourceResult>> {
     const binding = this.visible.resources.find(entry => entry.exposed === uri);
     if (!binding) throw new Error("Unknown resource");
     return this.audit.invoke(binding.grant, {}, async () => {
@@ -104,6 +106,7 @@ export class CatalogService extends CatalogListing {
       await this.recheck(binding);
       ctx.signal?.throwIfAborted();
       const result = await source.readResource(target, ctx);
+      if (isInputRequiredResult(result)) return result;
       const budget = new ContentBudget();
       return { contents: result.contents.map(item => {
         if (item.uri !== target) throw new Error("Unexpected resource URI");
@@ -114,7 +117,7 @@ export class CatalogService extends CatalogListing {
     });
   }
 
-  async prompt(name: string, args: Record<string, string>, ctx: Exchange): Promise<GetPromptResult> {
+  async prompt(name: string, args: Record<string, string>, ctx: Exchange): Promise<Interactive<GetPromptResult>> {
     const binding = this.visible.prompts.find(entry => entry.exposed === name);
     if (!binding) throw new Error("Unknown prompt");
     return this.audit.invoke(binding.grant, { argumentCount: Object.keys(args).length }, async () => {
@@ -128,6 +131,7 @@ export class CatalogService extends CatalogListing {
       await this.recheck(binding);
       ctx.signal?.throwIfAborted();
       const result = await source.getPrompt(target, args, ctx);
+      if (isInputRequiredResult(result)) return result;
       const budget = new ContentBudget();
       return {
         ...(result.description && { description: clean(result.description.slice(0, 4096)) }),

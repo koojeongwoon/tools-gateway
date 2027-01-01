@@ -1,3 +1,4 @@
+import type { Interactive } from "../domain/elicitation.js";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/client";
 import { CircuitBreaker, type CircuitBreakerOptions } from "../resilience/circuitBreaker.js";
 import type { CatalogSource, Exchange, ListOptions, UpstreamConnection } from "../domain/upstreamConnection.js";
@@ -32,7 +33,7 @@ export class ResilientUpstreamConnection implements UpstreamConnection {
     name: string,
     arguments_: Record<string, unknown>,
     exchange?: Exchange,
-  ): Promise<CallToolResult> {
+  ): Promise<Interactive<CallToolResult>> {
     return this.breaker.execute(() => this.inner.callTool(name, arguments_, exchange), exchange?.signal);
   }
 

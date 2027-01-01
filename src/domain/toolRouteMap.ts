@@ -1,3 +1,4 @@
+import type { Interactive } from "../domain/elicitation.js";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/client";
 import type { Exchange, ListOptions, UpstreamConnection } from "./upstreamConnection.js";
 import { deepFreeze } from "../utils/deepFreeze.js";
@@ -55,7 +56,7 @@ export class ToolRouteMap {
     publicName: string,
     arguments_: Record<string, unknown>,
     exchange?: Exchange,
-  ): Promise<CallToolResult> {
+  ): Promise<Interactive<CallToolResult>> {
     const route = this.get(publicName);
     if (!route) {
       throw new Error(`unknown tool: ${publicName}`);

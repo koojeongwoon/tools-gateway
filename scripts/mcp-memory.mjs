@@ -1,4 +1,4 @@
-// Run after pnpm build with node --expose-gc scripts/mcp-memory.mjs [sessions].
+// Run after pnpm build with node --expose-gc scripts/mcp-memory.mjs [sessions] [--elicitation].
 // Loopback only. Both SDK peers run in the same heap as the Gateway.
 import assert from "node:assert/strict";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
@@ -6,6 +6,7 @@ import Fastify from "fastify";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { McpServer, createMcpHandler } from "@modelcontextprotocol/server";
 import { registerMcpRoutes } from "../dist/src/api/mcpRoutes.js";
+import { ElicitationRelay } from "../dist/src/application/elicitation.js";
 import { CatalogSubscriptions } from "../dist/src/application/catalogSubscriptions.js";
 import { RequestToolRegistryBuilder } from "../dist/src/application/requestToolRegistryBuilder.js";
 import { loadMcpOAuthConfig } from "../dist/src/auth/mcpOAuthVerifier.js";
@@ -15,6 +16,24 @@ import { requestConnections } from "../dist/src/upstream/requestConnections.js";
 
 const total = Number(process.argv[2] ?? 1000);
 assert(Number.isSafeInteger(total) && total >= 100);
+const interactive = process.argv.includes("--elicitation");
+const tickets = new Map();
+let asked = 0, answered = 0, inputProgress = 0;
+const relay = new ElicitationRelay("test", {
+  grant: async () => ({ version: "1", signature: "fixture", form: true, domains: [] }),
+}, {
+  async issue(user, key, state) {
+    assert(tickets.size < 2);
+    tickets.set(user + key, state);
+    asked++;
+  },
+  async consume(user, key) {
+    const state = tickets.get(user + key);
+    assert(state && tickets.delete(user + key));
+    answered++;
+    return state;
+  },
+}, { log() {} });
 const cache = new DiscoveryCache();
 const subscriptions = new CatalogSubscriptions();
 const upstream = Fastify({ forceCloseConnections: true });
@@ -37,6 +56,16 @@ const handler = createMcpHandler(({ requestInfo }) => {
     })) };
   });
   server.server.setRequestHandler("tools/call", async (_, { mcpReq }) => {
+    if (interactive && !mcpReq.requestState()) {
+      return { resultType: "input_required", requestState: "opaque-" + owner, inputRequests: {
+        check: { method: "elicitation/create", params: { mode: "form", message: "Continue " + owner + "?",
+          requestedSchema: { type: "object", properties: { confirm: { type: "boolean" } }, required: ["confirm"] } } },
+      } };
+    }
+    if (interactive) {
+      assert.equal(mcpReq.requestState(), "opaque-" + owner);
+      assert(["accept", "decline", "cancel"].includes(mcpReq.inputResponses.check.action));
+    }
     calls++;
     const progressToken = mcpReq._meta?.progressToken;
     if (progressToken !== undefined) {
@@ -64,6 +93,7 @@ const builder = new RequestToolRegistryBuilder(new ToolRegistry([]), undefined, 
   return connection;
 }, undefined, [source], { exchange: async owner => owner });
 registerMcpRoutes(gateway, {
+  ...(interactive && { elicitation: relay }),
   subscriptions, requestToolRegistryBuilder: builder, oauthConfig: loadMcpOAuthConfig({}),
   oauthVerifier: { verify: async userId => ({ userId, systemRole: "USER", scopes: ["tool:*"], toolPatterns: ["fixture.*"] }) },
   config: { upstreams: [source], toolPolicy: { default: "deny", allow: ["fixture.*"], deny: [] } },
@@ -71,9 +101,17 @@ registerMcpRoutes(gateway, {
 const url = await listen(gateway);
 
 async function cycle(i) {
-  const client = new Client({ name: "fixture", version: "1" }, { versionNegotiation: { mode: i % 2 ? "legacy" : "auto" } });
+  const owner = "owner-" + (i % 257);
+  const client = new Client({ name: "fixture", version: "1" }, {
+    versionNegotiation: { mode: !interactive && i % 2 ? "legacy" : "auto" },
+    ...(interactive && { capabilities: { elicitation: { form: {} } } }),
+  });
+  if (interactive) client.setRequestHandler("elicitation/create", async ({ params }) => {
+    assert.equal(params.message, "[fixture] Continue " + owner + "?");
+    await setImmediate();
+    return i % 3 === 0 ? { action: "accept", content: { confirm: true } } : { action: i % 3 === 1 ? "decline" : "cancel" };
+  });
   try {
-    const owner = "owner-" + (i % 257);
     await client.connect(new StreamableHTTPClientTransport(url, {
       requestInit: { headers: { authorization: "Bearer " + owner } },
     }));
@@ -86,7 +124,12 @@ async function cycle(i) {
     assert.equal(tools.length, 12);
     assert(tools.every(t => t.title.startsWith(owner + "/")));
     const result = await client.callTool({ name: "fixture.item_0", arguments: { query: "hello" } }, {
-      onprogress: () => { progress++; },
+      onprogress: event => {
+        // The SDK announces each input round before dispatching the form.
+        if (event.total === 2) progress++;
+        else if (interactive && event.progress === 1 && event.total === undefined) inputProgress++;
+        else assert.fail("Unexpected progress event");
+      },
     });
     assert.equal(result.content[0]?.text, "ok");
   } finally {
@@ -102,7 +145,7 @@ async function measure(done) {
   }
   const { heapUsed, rss, external } = process.memoryUsage();
   console.log(JSON.stringify({
-    done, created, collected, calls, progress, probes, lists, listens, active: subscriptions.size,
+    done, created, collected, calls, progress, probes, lists, listens, asked, answered, inputProgress, pending: tickets.size, active: subscriptions.size,
     cache: cache.stats, heapUsed, rss, external, forcedGC: !!global.gc,
   }));
   assert(cache.stats.bytes <= 2 * 1024 * 1024 && cache.stats.entries <= 128);
@@ -116,6 +159,10 @@ try {
   await delay(500);
   await measure(total);
   assert.equal(calls, total);
+  assert.equal(asked, interactive ? total : 0);
+  assert.equal(answered, asked);
+  assert.equal(inputProgress, asked);
+  assert.equal(tickets.size, 0);
   assert.equal(progress, total);
   assert.equal(subscriptions.size, 0);
   assert(lists < created && probes < created);

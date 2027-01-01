@@ -50,10 +50,11 @@ export class ToolInvocationContext {
 
       if (this.auditLogger && this.requestContext?.userId) {
         const isError = (result as any)?.isError === true;
-        const resultJson = JSON.stringify(result ?? {});
+        const pending = (result as { resultType?: string })?.resultType === "input_required";
+        const resultJson = pending ? "{}" : JSON.stringify(result ?? {});
         const responseBytes = Buffer.byteLength(resultJson, "utf8");
         const outputTokens = estimateTokens(resultJson);
-        const creditsUsed = calculateCredits(toolName, requestBytes, responseBytes);
+        const creditsUsed = pending ? 0 : calculateCredits(toolName, requestBytes, responseBytes);
 
         void this.auditLogger.log({
           requestId,
@@ -62,7 +63,7 @@ export class ToolInvocationContext {
           toolName,
           enterprise: this.requestContext.enterprise,
           status: isError ? "ERROR" : "SUCCESS",
-          statusCode: isError ? 500 : 200,
+          statusCode: isError ? 500 : pending ? 202 : 200,
           durationMs,
           requestBytes,
           responseBytes,

@@ -138,6 +138,39 @@ describe("managed catalog", () => {
 });
 
 describe("authenticated catalog HTTP adapter", () => {
+  it("keeps server input settings scoped to the SSO session and separate from publication", async () => {
+    const { catalog, scan } = fixture();
+    const app = Fastify();
+    const origin = "https://gateway.invalid";
+    const headers = { origin, cookie: "tg_session=session", "x-requested-with": "tools-gateway" };
+    const version = "c".repeat(64);
+    const setting = { id: "docs", prefix: "kb", version, form: true, domains: ["login.example.org"],
+      personal: false, organization: false, changed: false };
+    const elicitation = { list: vi.fn(async () => [setting]), save: vi.fn(async () => setting) };
+    registerCatalogRoutes(app, { catalog, elicitation, origin, tenant: "tenant",
+      resolveSession: async id => id === "session" ? {
+        tenantId: "tenant", subject: "s", email: "e", userVersion: 1, iamAccessToken: actor.token,
+      } : undefined, userId: async () => actor.userId });
+    const post = (payload: object, extra: Record<string, string> = {}) =>
+      app.inject({ method: "POST", url: "/api/v1/catalog", headers: { ...headers, ...extra }, payload });
+    try {
+      expect((await app.inject("/elicitation")).statusCode).toBe(302);
+      const page = await app.inject({ url: "/elicitation", headers });
+      expect(page.body).toContain("확인 폼 허용");
+      expect(page.body).not.toMatch(/innerHTML|private-session/);
+      expect(page.headers["cache-control"]).toBe("no-store");
+      expect((await post({ action: "inputSettings" })).json()).toEqual({ servers: [setting] });
+      expect(elicitation.list).toHaveBeenCalledWith(actor.userId);
+      const save = { action: "saveInput", id: setting.id, version, form: true, domains: setting.domains };
+      expect((await post(save, { cookie: "" })).statusCode).toBe(401);
+      expect((await post(save, { origin: "https://evil.invalid" })).statusCode).toBe(403);
+      expect((await post({ ...save, ownerId: "someone" })).statusCode).toBe(400);
+      expect((await post({ ...save, domains: Array(17).fill("login.example.org") })).statusCode).toBe(400);
+      expect((await post(save)).json()).toEqual(setting);
+      expect(elicitation.save).toHaveBeenCalledExactlyOnceWith(actor.userId, setting.id, version, { form: true, domains: setting.domains });
+      expect(scan).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
   it("requires same-origin SSO and refuses addresses, extra fields, duplicate cookies and out-of-tenant sessions", async () => {
     const { catalog, scan } = fixture();
     const app = Fastify();

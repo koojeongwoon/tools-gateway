@@ -1,10 +1,32 @@
-import { Client, StreamableHTTPClientTransport, type CallToolResult, type Tool } from "@modelcontextprotocol/client";
+import { CLIENT_CAPABILITIES_META_KEY, Client, StreamableHTTPClientTransport, type CallToolResult, type Tool,
+  type InputRequiredResult } from "@modelcontextprotocol/client";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/ajv";
 import { resolveUpstreamHeaders, type UpstreamConfig } from "../config/upstreamConfig.js";
 import type { CatalogSource, Exchange, ListOptions, UpstreamConnection } from "../domain/upstreamConnection.js";
-import { AttachmentTransport, upstreamFetch } from "./streamingFetch.js";
+import { AttachmentTransport, upstreamFetch, withInputResponseLimit } from "./streamingFetch.js";
 import { boundResponse, catalogPages } from "./catalogLimits.js";
 import type { DiscoverySession } from "./discoveryCache.js";
+
+import { InputRejected, type Interactive } from "../domain/elicitation.js";
+
+// Intercept only the SDK's typed non-complete result seam. The public high-level
+// calls still validate final output and mirror MCP headers. No automatic replay,
+// sampling handler, or connection-global reference to a user is installed.
+class AwaitingInput {
+  constructor(readonly result: InputRequiredResult) {}
+}
+
+class RelayClient extends Client {
+  protected override _resolveNonCompleteResult(payload: {
+    kind: "input_required"; inputRequests: Record<string, unknown>; requestState?: string;
+  }): Promise<never> {
+    return Promise.reject(new AwaitingInput({
+      resultType: "input_required",
+      inputRequests: payload.inputRequests as NonNullable<InputRequiredResult["inputRequests"]>,
+      ...(payload.requestState !== undefined && { requestState: payload.requestState }),
+    }));
+  }
+}
 
 export class RemoteMcpConnection implements UpstreamConnection, CatalogSource {
   readonly id: string;
@@ -25,8 +47,9 @@ export class RemoteMcpConnection implements UpstreamConnection, CatalogSource {
     this.id = config.id;
     this.toolPrefix = config.toolPrefix;
     this.timeoutMs = config.timeoutMs;
-    this.client = new Client({ name: "tools-gateway", version: "0.1.0" }, {
+    this.client = new RelayClient({ name: "tools-gateway", version: "0.1.0" }, {
       versionNegotiation: { mode: "auto" },
+      inputRequired: { autoFulfill: false },
       // The SDK memoizes output validators by list revision. A process-lived
       // AJV engine would retain every older revision on static connections.
       jsonSchemaValidator: { getValidator: schema => new AjvJsonSchemaValidator().getValidator(schema) },
@@ -97,8 +120,30 @@ export class RemoteMcpConnection implements UpstreamConnection, CatalogSource {
     return result.tools;
   }
 
-  callTool(name: string, args: Record<string, unknown>, exchange: Exchange = {}): Promise<CallToolResult> {
-    return this.request(() => this.client.callTool({ name, arguments: args }, this.options(exchange)));
+  private async interact<T>(ctx: Exchange, call: (extra: Record<string, unknown>) => Promise<T>): Promise<Interactive<T>> {
+    const input = ctx.input;
+    const modern = this.client.getProtocolEra() === "modern";
+    if (!modern && input?.answers) throw new InputRejected();
+    const extra = !modern || !input ? {} : {
+      _meta: { [CLIENT_CAPABILITIES_META_KEY]: { elicitation: {
+        ...(input.modes.form && { form: {} }), ...(input.modes.url && { url: {} }),
+      } } },
+      ...(input.state !== undefined && { requestState: input.state }),
+      ...(input.answers && { inputResponses: input.answers }),
+    };
+    return this.request(async () => {
+      try {
+        return await (modern && input ? withInputResponseLimit(() => call(extra)) : call(extra));
+      } catch (error) {
+        if (!(error instanceof AwaitingInput)) throw error;
+        if (!modern || !input) throw new InputRejected();
+        return error.result;
+      }
+    });
+  }
+
+  callTool(name: string, args: Record<string, unknown>, exchange: Exchange = {}): Promise<Interactive<CallToolResult>> {
+    return this.interact(exchange, extra => this.client.callTool({ name, arguments: args, ...extra }, this.options(exchange)));
   }
 
   get capabilities() {
@@ -121,11 +166,11 @@ export class RemoteMcpConnection implements UpstreamConnection, CatalogSource {
   }
 
   readResource(uri: string, ctx: Exchange) {
-    return this.request(() => this.client.readResource({ uri }, { ...this.options(ctx), cacheMode: "bypass" }));
+    return this.interact(ctx, extra => this.client.readResource({ uri, ...extra }, { ...this.options(ctx), cacheMode: "bypass" }));
   }
 
   getPrompt(name: string, args: Record<string, string>, ctx: Exchange) {
-    return this.request(() => this.client.getPrompt({ name, arguments: args }, this.options(ctx)));
+    return this.interact(ctx, extra => this.client.getPrompt({ name, arguments: args, ...extra }, this.options(ctx)));
   }
 
   close(): Promise<void> {

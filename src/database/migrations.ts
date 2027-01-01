@@ -388,4 +388,26 @@ CREATE TABLE mcp_catalog_publications (
 CREATE INDEX mcp_catalog_custom ON mcp_catalog_publications(custom_id) WHERE personal;
 `,
   },
+  {
+    version: 18,
+    name: "mcp_elicitation_policies",
+    sql: `
+ALTER TABLE tool_usage_logs ADD COLUMN elicitation_context JSONB;
+CREATE TABLE mcp_elicitation_policies (
+  tenant_id VARCHAR(100) NOT NULL,
+  personal BOOLEAN NOT NULL,
+  source_id TEXT NOT NULL,
+  custom_id VARCHAR(64) REFERENCES user_mcp_upstreams(id) ON DELETE CASCADE,
+  signature CHAR(64) NOT NULL,
+  revision UUID NOT NULL,
+  form BOOLEAN NOT NULL DEFAULT FALSE,
+  domains TEXT[] NOT NULL DEFAULT '{}' CHECK (cardinality(domains) <= 16 AND octet_length(domains::text) <= 4608),
+  updated_by VARCHAR(64) REFERENCES users(id) ON DELETE SET NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (tenant_id, personal, source_id),
+  CHECK ((personal AND custom_id IS NOT NULL AND custom_id = source_id) OR (NOT personal AND custom_id IS NULL))
+);
+CREATE INDEX mcp_elicitation_custom ON mcp_elicitation_policies(custom_id) WHERE personal;
+`,
+  },
 ];

@@ -1,3 +1,4 @@
+import type { Interactive } from "../domain/elicitation.js";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/client";
 import { ToolRouteMap } from "./toolRouteMap.js";
 import type { Exchange, ListOptions, UpstreamConnection } from "./upstreamConnection.js";
@@ -58,7 +59,7 @@ export class ToolRegistry {
     publicName: string,
     arguments_: Record<string, unknown>,
     exchange?: Exchange,
-  ): Promise<CallToolResult> {
+  ): Promise<Interactive<CallToolResult>> {
     return this.routeMap.call(publicName, arguments_, exchange);
   }
 
