@@ -449,11 +449,7 @@ function Manage({ page, ...props }: PageProps & { page: "servers" | "keys" }) {
                   )}
                   <HStack gap={2} wrap="wrap" hAlign="end">
                     {"toolPrefix" in item && can(actor.grants, "catalog") && (
-                      <Button
-                        label="공개 설정"
-                        variant="ghost"
-                        onClick={() => location.assign("/catalog#" + encodeURIComponent(item.id))}
-                      />
+                      <Button label="공개 설정" variant="ghost" onClick={() => props.go("catalog", item.id)} />
                     )}
                     {"toolPrefix" in item && can(actor.grants, page, "U") && (
                       <Button label="설명 수정" onClick={() => edit(item)} />

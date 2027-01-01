@@ -2,6 +2,7 @@ import Fastify from "fastify";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { registerEnterpriseRoutes } from "../src/api/enterpriseRoutes.js";
+import { CONSOLE_HTML } from "../src/ui/consoleHtml.js";
 import { parseGatewayConfig } from "../src/config/upstreamConfig.js";
 import { ManagementError } from "../src/daemonManagement/model.js";
 
@@ -35,6 +36,16 @@ function setup() {
 }
 
 describe("enterprise employee and organization views", () => {
+  it("serves the shared console only after authenticating a direct link", async () => {
+    const f = setup();
+    try {
+      expect((await f.app.inject("/enterprise")).statusCode).toBe(302);
+      const page = await f.app.inject({ url: "/enterprise", headers });
+      expect(page.body).toBe(CONSOLE_HTML);
+      expect(page.headers["cache-control"]).toBe("no-store");
+      expect(f.events).not.toHaveBeenCalled();
+    } finally { await f.app.close(); }
+  });
   it("limits an employee to their own organization and account", async () => {
     const f = setup();
     const event = randomUUID();

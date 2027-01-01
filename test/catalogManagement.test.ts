@@ -1,6 +1,7 @@
 import Fastify from "fastify";
 import { describe, expect, it, vi } from "vitest";
 import { registerCatalogRoutes } from "../src/api/catalogRoutes.js";
+import { CONSOLE_HTML } from "../src/ui/consoleHtml.js";
 import { CatalogManagement, type Scan } from "../src/application/catalogManagement.js";
 import type { GatewayConfig, UpstreamConfig } from "../src/config/upstreamConfig.js";
 import { assertSelection, catalogServer, entryKey, proposedSelection } from "../src/domain/catalogPublication.js";
@@ -156,7 +157,7 @@ describe("authenticated catalog HTTP adapter", () => {
     try {
       expect((await app.inject("/elicitation")).statusCode).toBe(302);
       const page = await app.inject({ url: "/elicitation", headers });
-      expect(page.body).toContain("확인 폼 허용");
+      expect(page.body).toBe(CONSOLE_HTML);
       expect(page.body).not.toMatch(/innerHTML|private-session/);
       expect(page.headers["cache-control"]).toBe("no-store");
       expect((await post({ action: "inputSettings" })).json()).toEqual({ servers: [setting] });
@@ -186,7 +187,7 @@ describe("authenticated catalog HTTP adapter", () => {
       const inspect = { action: "inspect", id: "docs" };
       expect((await app.inject("/catalog")).statusCode).toBe(302);
       const html = await app.inject({ url: "/catalog", headers });
-      expect(html.body).toContain("MCP 공개 설정");
+      expect(html.body).toBe(CONSOLE_HTML);
       expect(html.body).not.toMatch(/innerHTML|private-session/);
       for (const cookie of ["", "tg_session=none", "tg_session=other", "tg_session=%", "tg_session=session; tg_session=session"]) {
         expect((await post(inspect, { cookie })).statusCode).toBe(401);
