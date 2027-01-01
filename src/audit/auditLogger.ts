@@ -9,7 +9,15 @@ export interface EnterpriseDecision {
   reason?: "device_proof_unavailable" | "permission_denied" | "authorization_changed" | "upstream_unavailable";
 }
 
+export interface ElicitationDecision {
+  decision: "requested" | "accept" | "decline" | "cancel" | "blocked";
+  round: number;
+  method: "tools/call" | "resources/read" | "prompts/get";
+  mode?: "form" | "url" | undefined;
+}
+
 export interface ToolAuditLogEntry {
+  elicitation?: ElicitationDecision | undefined;
   enterprise?: EnterpriseDecision | undefined;
   requestId?: string | undefined;
   userId: string;
@@ -79,6 +87,12 @@ export class AuditLogger {
    * Immediately buffers entry into memory and flushes if batch threshold is reached.
    */
   log(entry: ToolAuditLogEntry): void {
+    // A slow database may keep a batch in flight across many prompt
+    // rounds. Enforce the retry budget even while that write is outstanding.
+    if (this.queue.length >= this.maxQueueSize) {
+      this.writeFallbackFile([entry]);
+      return;
+    }
     this.queue.push(entry);
     if (this.queue.length >= this.batchSize) {
       void this.flush();
@@ -92,8 +106,9 @@ export class AuditLogger {
     if (this.queue.length === 0 || this.isFlushing) return;
     this.isFlushing = true;
 
-    const toProcess = this.queue;
-    this.queue = [];
+    // Stay below PostgreSQL's parameter limit even after an outage.
+    const toProcess = this.queue.splice(0, 1000);
+    let written = false;
 
     try {
       // Build dynamic multi-row INSERT query for batch efficiency
@@ -104,7 +119,7 @@ export class AuditLogger {
       for (const entry of toProcess) {
         const maskedArgs = entry.arguments ? maskSensitiveArguments(entry.arguments) : null;
         valueRows.push(
-          `($${paramIndex}, $${paramIndex + 1}, $${paramIndex + 2}, $${paramIndex + 3}, $${paramIndex + 4}, $${paramIndex + 5}, $${paramIndex + 6}, $${paramIndex + 7}, $${paramIndex + 8}, $${paramIndex + 9}, $${paramIndex + 10}, $${paramIndex + 11}, $${paramIndex + 12}, $${paramIndex + 13}, $${paramIndex + 14}, $${paramIndex + 15})`,
+          `($${paramIndex}, $${paramIndex + 1}, $${paramIndex + 2}, $${paramIndex + 3}, $${paramIndex + 4}, $${paramIndex + 5}, $${paramIndex + 6}, $${paramIndex + 7}, $${paramIndex + 8}, $${paramIndex + 9}, $${paramIndex + 10}, $${paramIndex + 11}, $${paramIndex + 12}, $${paramIndex + 13}, $${paramIndex + 14}, $${paramIndex + 15}, $${paramIndex + 16})`,
         );
         values.push(
           entry.requestId ?? null,
@@ -123,18 +138,20 @@ export class AuditLogger {
           isValidIp(entry.ipAddress) ? entry.ipAddress : null,
           entry.userAgent ?? null,
           entry.enterprise ? JSON.stringify(entry.enterprise) : null,
+          entry.elicitation ? JSON.stringify(entry.elicitation) : null,
         );
-        paramIndex += 16;
+        paramIndex += 17;
       }
 
       await this.pool.query(
         `INSERT INTO tool_usage_logs (
           request_id, user_id, api_key_id, tool_name, status, status_code, duration_ms,
           request_bytes, response_bytes, input_tokens, output_tokens, credits_used, arguments,
-          ip_address, user_agent, enterprise_context
+          ip_address, user_agent, enterprise_context, elicitation_context
         ) VALUES ${valueRows.join(", ")}`,
         values,
       );
+      written = true;
     } catch (error) {
       console.error("[AuditLogger] Failed to write batch tool usage logs to database:", error);
       this.writeFallbackFile(toProcess);
@@ -148,6 +165,7 @@ export class AuditLogger {
     } finally {
       this.isFlushing = false;
     }
+    if (written && this.queue.length && (!this.timer || this.queue.length >= this.batchSize)) await this.flush();
   }
 
   private writeFallbackFile(entries: ToolAuditLogEntry[]): void {

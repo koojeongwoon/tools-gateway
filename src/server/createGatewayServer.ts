@@ -2,7 +2,10 @@ import { AGENT_TOOL_COMMANDS, validateAgentToolsArguments, validateAgentToolsRes
 import type { Catalog } from "../domain/catalog.js";
 import { exchangeFor } from "./exchange.js";
 import { toolPresentation } from "../domain/toolPresentation.js";
-import { McpServer } from "@modelcontextprotocol/server";
+import type { Elicit } from "../application/elicitation.js";
+import { clientInput, interactive } from "./elicitation.js";
+import { requireInput } from "../domain/elicitation.js";
+import { McpServer, isInputRequiredResult } from "@modelcontextprotocol/server";
 import { ToolSchemas } from "./toolSchemas.js";
 import type { ToolPolicy } from "../policy/toolPolicy.js";
 import type { ToolRegistry } from "../domain/toolRegistry.js";
@@ -23,6 +26,7 @@ import type { JevVirtualRouter } from "../jev/jevVirtualRouter.js";
 export type { GatewayRequestContext };
 
 export interface GatewayServerOptions {
+  elicit?: Elicit | undefined;
   delimiter?: string;
   signal?: AbortSignal;
   managed?: { revision: number; organization: string; recheck(name: string): Promise<void> };
@@ -30,6 +34,10 @@ export interface GatewayServerOptions {
 
 const argumentSanitizer = new ToolArgumentSanitizer({ strict: true });
 const outboundSecretLeakGuard = new OutboundSecretLeakGuard();
+
+// A legacy client may send a full journal entry even though it cannot complete
+// the confirmation. Protect the initial, blocked and resumed calls alike.
+const privateKnowledgeTool = /\.(?:commit_new_knowledge|review_learning_knowledge_candidate)$/;
 
 // Discovery and initialization describe the Gateway, never a user's upstreams.
 export function createGatewayProtocolServer(listChanged = false, catalog?: Catalog): McpServer {
@@ -113,7 +121,11 @@ export function createGatewayServer(
         const managed = serverOptions?.managed;
         const summary = managed ? { policyRevision: managed.revision, organization: managed.organization,
           deviceProof: "unverified", externalInspection: "disabled" } : auditArguments;
-        return invocationContext.invoke(tool.publicName, summary, async () => {
+        const privateInput = clientInput(ctx);
+        const confidential = privateKnowledgeTool.test(tool.publicName) || privateInput.answers !== undefined
+          || privateInput.state !== undefined || privateInput.modes.form || privateInput.modes.url;
+        const logArgs = confidential && !managed && !command ? { argumentCount: Object.keys(argsObj).length } : summary;
+        return invocationContext.invoke(tool.publicName, logArgs, async () => {
           // Security Guardrail: Validate & sanitize tool invocation arguments
           if (command) validateAgentToolsArguments(command, argsObj);
           else argumentSanitizer.validate(argsObj);
@@ -140,7 +152,11 @@ export function createGatewayServer(
           }
 
           try {
-            const rawResult = await registry.call(tool.publicName, argsObj, exchange);
+            requireInput(route);
+            const rawResult = await interactive(privateInput, command ? undefined : serverOptions?.elicit, {
+              id: route.upstreamId, prefix: route.connection.toolPrefix, name: tool.publicName, method: "tools/call", args: argsObj,
+            }, exchange, next => registry.call(tool.publicName, argsObj, next));
+            if (isInputRequiredResult(rawResult)) return rawResult;
             // AI Guardrail: Sanitize and redact high-entropy keys/PII from tool output
             return command ? validateAgentToolsResult(command, rawResult) : sanitizeToolResult(rawResult);
           } catch (upstreamError: any) {
@@ -185,10 +201,13 @@ export function createGatewayServer(
         async (arguments_, ctx) => {
           const exchange = exchangeFor(ctx, serverOptions?.signal);
           const argsObj = isArgumentsObject(arguments_) ? arguments_ : {};
+          const request = clientInput(ctx);
+          // A second route decision could select a different destination on retry.
+          requireInput(request.state === undefined && request.answers === undefined);
           const intent = String(argsObj.intent || "");
           const rawParams = isArgumentsObject(argsObj.parameters) ? argsObj.parameters : {};
 
-          return invocationContext.invoke(metaTool.name, argsObj, async () => {
+          return invocationContext.invoke(metaTool.name, { argumentCount: Object.keys(rawParams).length }, async () => {
             argumentSanitizer.validate(rawParams);
 
             if (jevGuardrail) {
@@ -213,6 +232,7 @@ export function createGatewayServer(
 
             try {
               const rawResult = await registry.call(targetToolName, rawParams, exchange);
+              requireInput(!isInputRequiredResult(rawResult));
               const sanitizedResult = sanitizeToolResult(rawResult);
 
               return {

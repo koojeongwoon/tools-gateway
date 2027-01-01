@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { upstreamFetch, withInputResponseLimit } from "../src/upstream/streamingFetch.js";
 import { boundResponse, CatalogLimit, catalogPages, catalogResponseLimit } from "../src/upstream/catalogLimits.js";
 
 describe("catalog response budgets", () => {
@@ -11,6 +12,23 @@ describe("catalog response budgets", () => {
         .toBe(3 * 1024 * 1024);
     }
     expect(catalogResponseLimit(JSON.stringify({ method: "tools/call", params: { method: "resources/list" } }))).toBeUndefined();
+  });
+
+  it("keeps the interactive response budget local to each concurrent SDK call", async () => {
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response("ordinary", { headers: { "content-length": String(3 * 1024 * 1024 + 1) } }));
+    const body = JSON.stringify({ method: "tools/call", params: {
+      _meta: { "io.modelcontextprotocol/clientCapabilities": {} }, arguments: { message: "elicitation" },
+    } });
+    const send = async () => {
+      await Promise.resolve();
+      return (await upstreamFetch("https://example.invalid", { method: "POST", body })).text();
+    };
+    try {
+      const [limited, ordinary] = await Promise.allSettled([withInputResponseLimit(send), send()]);
+      expect(limited).toMatchObject({ status: "rejected", reason: expect.any(CatalogLimit) });
+      expect(ordinary).toEqual({ status: "fulfilled", value: "ordinary" });
+    } finally { fetcher.mockRestore(); }
   });
 
   it("cancels a chunked SSE stream at the byte limit, including dishonest content lengths", async () => {

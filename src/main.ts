@@ -31,6 +31,10 @@ import { CustomUpstreamService } from "./api/customUpstreamService.js";
 import { EnvelopeCrypto } from "./crypto/envelopeCrypto.js";
 import { AuditLogger } from "./audit/auditLogger.js";
 import { EnterpriseReader, registerEnterpriseRoutes } from "./api/enterpriseRoutes.js";
+import { ElicitationRelay } from "./application/elicitation.js";
+import { ElicitationSettings } from "./application/elicitationSettings.js";
+import { PostgresInputSettings } from "./database/elicitationStore.js";
+import { RedisInputSessions } from "./database/inputSessions.js";
 import { CatalogManagement } from "./application/catalogManagement.js";
 import { PostgresPublicationStore } from "./database/catalogPublicationStore.js";
 import { RemoteCatalogProbe } from "./upstream/catalogProbe.js";
@@ -152,7 +156,12 @@ if (!databasePool || !customUpstreamService) throw new Error("MCP OAuth authenti
 const catalog = new CatalogManagement(config, lifecycleConfig.tenantId,
   new PostgresPublicationStore(databasePool, lifecycleConfig.tenantId, config.upstreams.map(s => s.id)),
   new RemoteCatalogProbe(customUpstreamService, delegationClient));
-const auditLogger = databasePool ? new AuditLogger(databasePool) : undefined;
+const auditLogger = new AuditLogger(databasePool);
+const inputSettings = new ElicitationSettings(config, lifecycleConfig.tenantId,
+  new PostgresInputSettings(databasePool, lifecycleConfig.tenantId));
+if (!redis) throw new Error("MCP input confirmations require Redis");
+const elicitation = new ElicitationRelay(lifecycleConfig.tenantId, inputSettings,
+  new RedisInputSessions(redis, new EnvelopeCrypto("mcp-input-v1:" + masterSecret)), auditLogger);
 const r2AuditConfig = loadR2AuditConfig();
 const r2AuditArchiver = databasePool && r2AuditConfig.enabled
   ? new R2AuditArchiver(r2AuditConfig, databasePool)
@@ -187,7 +196,7 @@ if (oauthConfig) {
     config,
   );
   registerCatalogRoutes(app, {
-    catalog, tenant: oauthConfig.tenantId, origin: new URL(oauthConfig.redirectUri).origin,
+    catalog, elicitation: inputSettings, tenant: oauthConfig.tenantId, origin: new URL(oauthConfig.redirectUri).origin,
     resolveSession: id => sessionStore.resolve(id), userId: session => apiKeys.ensureLocalUser(session),
   });
   // Organization reads can use the existing IAM reader without enabling the device report routes.
@@ -244,6 +253,7 @@ registerMcpRoutes(app, {
   oauthConfig: mcpOAuthConfig,
   oauthVerifier: new McpOAuthVerifier(databasePool, mcpOAuthConfig, undefined, reservedPrefixes),
   catalogReader: catalog,
+  elicitation,
   requestToolRegistryBuilder,
   auditLogger,
   jevGuardrail,

@@ -195,6 +195,7 @@ pnpm start
 기본 endpoint:
 
 - 리소스와 프롬프트 공개 설정은 SSO 로그인 후 `/catalog`에서 관리합니다.
+- 서버가 사용자에게 요청할 수 있는 확인 폼과 외부 링크는 [사용자 입력 설정](docs/mcp-gateway.md#사용자-입력-요청-elicitation)(`/elicitation`)에서 관리합니다. Knowledge의 지식 저장과 학습 후보 검토에는 폼을 지원하는 클라이언트가 필요합니다.
 - MCP: `POST /mcp`
 - Public MCP: `POST https://tools-gateway.lynply.com/mcp` (OAuth Bearer 액세스 토큰 필수)
 - Liveness: `GET /healthz`

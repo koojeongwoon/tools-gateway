@@ -12,6 +12,36 @@ import type { UpstreamConnection } from "../src/upstream/upstreamConnection.js";
 import { ScopeGuard } from "../src/auth/scopeGuard.js";
 
 describe("MCP gateway server", () => {
+  it("never logs the private journal or review note of an unsupported client", async () => {
+    const log = vi.fn();
+    const tools = ["commit_new_knowledge", "review_learning_knowledge_candidate"];
+    const registry = new ToolRegistry([{
+      id: "knowledge", toolPrefix: "knowledge", close: async () => {},
+      listTools: async () => tools.map(name => ({ name, inputSchema: {
+        type: "object", properties: { content: { type: "string" }, note: { type: "string" } },
+      } })),
+      callTool: async () => ({ isError: true, content: [{ type: "text", text: "Form required" }] }),
+    }]);
+    await registry.refresh();
+    const server = createGatewayServer(registry, new ToolPolicy({ default: "deny", allow: ["knowledge.*"], deny: [] }),
+      undefined, { log } as unknown as import("../src/audit/auditLogger.js").AuditLogger, { userId: "test" });
+    const client = new Client({ name: "unsupported", version: "1" });
+    const [a, b] = InMemoryTransport.createLinkedPair();
+    try {
+      await Promise.all([server.connect(a), client.connect(b)]);
+      for (const tool of tools) {
+        const result = await client.callTool({ name: "knowledge." + tool, arguments: { content: "private body", note: "private note" } });
+        expect(result.isError).toBe(true);
+      }
+      expect(log).toHaveBeenCalledTimes(2);
+      expect(JSON.stringify(log.mock.calls)).not.toMatch(/private body|private note/);
+      for (const [entry] of log.mock.calls) expect(entry.arguments).toEqual({ argumentCount: 2 });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
   it("exposes prefixed tools and forwards calls end to end", async () => {
     const callTool = vi.fn(async (): Promise<CallToolResult> => ({
       content: [{ type: "text", text: "forwarded" }],
