@@ -1,6 +1,7 @@
 import { mcpCallback } from "../auth/webMcpAuthorization.js";
 import type { WebMcpDelegation } from "../application/webMcpDelegation.js";
-import type { FastifyInstance } from "fastify";
+import type { FastifyInstance, FastifyRequest } from "fastify";
+import { can, type Grants, type Menu } from "../domain/gatewayPermissions.js";
 import { z } from "zod";
 import type { CatalogManagement } from "../application/catalogManagement.js";
 import type { GatewaySession } from "../auth/oauthSession.js";
@@ -15,7 +16,7 @@ import { sessionCookie } from "./sessionCookie.js";
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const command = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("connectMcp"), destination: z.enum(["/tasks", "/catalog"]) }).strict(),
+  z.object({ action: z.literal("connectMcp"), destination: z.enum(["/tasks", "/catalog", "/"]) }).strict(),
   z.object({ action: z.literal("disconnectMcp") }).strict(),
   z.object({ action: z.literal("servers") }).strict(),
   z.object({ action: z.literal("taskSettings") }).strict(),
@@ -31,6 +32,7 @@ const command = z.discriminatedUnion("action", [
 ]);
 
 interface Options {
+  access?(request: FastifyRequest): Grants;
   tenant: string;
   origin: string;
   resolveSession(id: string): Promise<GatewaySession | undefined>;
@@ -71,18 +73,25 @@ export function registerCatalogRoutes(app: FastifyInstance, options: Options) {
       } catch { return reply.redirect("/tasks?mcp=failed"); }
     });
   }
-  const page = (url: string, html: string) => app.get(url, async (request, reply) => {
+  const page = (url: string, menu: Menu, html: string) => app.get(url, async (request, reply) => {
     reply.header("cache-control", "no-store");
     try {
       if (!await authenticate(request.headers.cookie)) return reply.redirect("/api/v1/auth/login");
-      return reply.type("text/html; charset=utf-8").send(html);
+      const grants = options.access?.(request);
+      let output = html;
+      if (grants) {
+        if (!can(grants, menu, "U")) output = output.replace('<html lang="ko">', '<html lang="ko" data-readonly="true">');
+        if (!can(grants,"catalog")) output = output.replace(/<a href="\/catalog">[^<]+<\/a>/g, "");
+        if (!can(grants,"elicitation")) output = output.replace(/<a href="\/elicitation">[^<]+<\/a>/g, "");
+      }
+      return reply.type("text/html; charset=utf-8").send(output);
     } catch {
       return reply.code(503).send({ error: "catalog_unavailable" });
     }
   });
-  page("/catalog", CATALOG_HTML);
-  if (options.tasks) page("/tasks", TASKS_HTML);
-  if (options.elicitation) page("/elicitation", ELICITATION_HTML);
+  page("/catalog", "catalog", CATALOG_HTML);
+  if (options.tasks) page("/tasks", "tasks", TASKS_HTML);
+  if (options.elicitation) page("/elicitation", "elicitation", ELICITATION_HTML);
   app.post("/api/v1/catalog", { bodyLimit: 20 * 1024 }, async (request, reply) => {
     reply.header("cache-control", "no-store");
     if (request.headers.origin !== options.origin || request.headers["x-requested-with"] !== "tools-gateway") {

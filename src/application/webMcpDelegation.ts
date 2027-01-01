@@ -7,7 +7,7 @@ export interface WebLogin {
   session: GatewaySession;
 }
 
-export type Destination = "/tasks" | "/catalog";
+export type Destination = "/tasks" | "/catalog" | "/";
 type Challenge = { kind: "pending"; state: string; verifier: string; destination: Destination };
 type Grant = { kind: "connected"; access: string; refresh?: string; expires: number };
 export type WebGrant = Challenge | Grant | { kind: "exchanging" };

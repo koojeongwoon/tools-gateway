@@ -30,7 +30,7 @@ function memorySessions(): InputSessions & { items: Map<string, Continuation> } 
 async function setup() {
   const gateway = Fastify({ forceCloseConnections: true });
   const upstream = Fastify({ forceCloseConnections: true });
-  const state = { version: "1", form: true, domains: ["login.example.org"], seconds: 0, calls: 0,
+  const state = { clientId: "desktop", version: "1", form: true, domains: ["login.example.org"], seconds: 0, calls: 0,
     accepted: 0, ordinary: false, outage: false, repeat: false, extraGrant: false, method: "form", revoked: false, url: "https://login.example.org/authorize?ref=opaque" };
   const input = (ctx: ServerContext): InputRequiredResult | undefined => {
     state.calls++;
@@ -80,7 +80,7 @@ async function setup() {
     auditLogger: { log } as unknown as AuditLogger,
     config: { upstreams: [source], toolPolicy: { default: "deny", allow: ["kb.*"], deny: [] } },
     oauthConfig: loadMcpOAuthConfig({}), oauthVerifier: { verify: async userId => !state.revoked ? {
-      userId, scopes: ["tool:*"], systemRole: "USER", toolPatterns: state.extraGrant ? ["kb.*", "docs.*"] : ["kb.*"],
+      userId, oauthClientId: state.clientId, scopes: ["tool:*"], systemRole: "USER", toolPatterns: state.extraGrant ? ["kb.*", "docs.*"] : ["kb.*"],
     } : undefined },
     requestToolRegistryBuilder: new RequestToolRegistryBuilder(new ToolRegistry([]), undefined,
       requestConnections(new DiscoveryCache()), undefined, [source], { exchange: async () => "delegated" }),
@@ -143,6 +143,10 @@ describe("MCP elicitation over HTTP", () => {
       expect(first).toMatchObject({ resultType: "input_required" });
       expect(JSON.stringify(first)).not.toContain("upstream-private");
       const params = { requestState: first.requestState, inputResponses: { verify: { action: "accept", content: { confirm: true } } } };
+      f.state.clientId = "another-client";
+      await f.post(params);
+      expect(f.state.accepted).toBe(0);
+      f.state.clientId = "desktop";
       await f.post(params, "other");
       await f.post({ ...params, arguments: { x: 2 } });
       await f.post(params, "a", { url: {} });

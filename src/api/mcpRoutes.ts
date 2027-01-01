@@ -1,4 +1,6 @@
 import type { TaskRelay } from "../application/taskRelay.js";
+import { forbidden, type ClientToolAccess } from "../application/clientToolAccess.js";
+import { executionMode } from "../domain/clientPolicy.js";
 import type { GatewayTasks } from "../server/tasks.js";
 import { fitsInputBudget, ticketPattern } from "../domain/elicitation.js";
 import type { ElicitationRelay } from "../application/elicitation.js";
@@ -26,6 +28,7 @@ import type { JevVirtualRouter } from "../jev/jevVirtualRouter.js";
 
 export interface McpRoutesOptions {
   config: GatewayConfig;
+  clientAccess?: Pick<ClientToolAccess, "bind" | "approve">;
   subscriptions?: CatalogSubscriptions;
   catalogReader?: CatalogReader;
   elicitation?: ElicitationRelay;
@@ -92,8 +95,8 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
 
   app.post("/mcp", { bodyLimit: MCP_BODY_LIMIT, preParsing: mcpBodyBudget() }, async (request, reply) => {
     const token = bearerToken(request.headers.authorization);
-    const principal = token ? await options.oauthVerifier.verify(token, managedUsers) : undefined;
-    if (!principal || !token) {
+    const identity = token ? await options.oauthVerifier.verify(token, managedUsers) : undefined;
+    if (!identity || !token) {
       return reply
         .header(
           "WWW-Authenticate",
@@ -110,6 +113,10 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
         requestState?: unknown; inputResponses?: unknown };
     } | undefined;
     const method = typeof body?.method === "string" ? body.method : "";
+    const clients = options.clientAccess;
+    const principal = clients ? await clients.bind(identity, ["tools/list", "tools/call", "initialize",
+      "server/discover"].includes(method)).catch(() => undefined) : identity;
+    if (!principal) return reply.code(503).send({ error: "access_unavailable" });
     const { requestState, inputResponses } = body?.params ?? {};
     if (method === "tasks/update") {
       if (requestState !== undefined || !inputResponses || typeof inputResponses !== "object"
@@ -135,8 +142,10 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
     const requestId = access?.organization ? randomUUID() : request.id;
     const reverify = async () => {
       const latest = await options.oauthVerifier.verify(token, managedUsers);
-      if (!latest || latest.userId !== principal.userId) throw new Error("Access expired");
-      return latest;
+      if (!latest || latest.userId !== principal.userId || latest.oauthClientId !== principal.oauthClientId) {
+        throw new Error("Access expired");
+      }
+      return clients ? clients.bind(latest) : latest;
     };
     const managed = access?.organization ? {
       organization: access.organization, revision: access.revision,
@@ -149,6 +158,19 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
       },
     } : undefined;
     let requestedTool: string | undefined;
+    let requestedPrefix: string | undefined;
+    if (method === "tools/call" && principal.clientPolicy) {
+      const matches = [...principal.clientPolicy.rules.keys()].filter(name =>
+        name.replaceAll(".", delimiter) === body?.params?.name);
+      if (matches.length !== 1) {
+        options.auditLogger?.log({ requestId, userId: principal.userId, oauthClientId: principal.oauthClientId,
+          toolName: "gateway.unlisted", status: "FORBIDDEN", statusCode: 403, durationMs: 0,
+          ...(managed && { enterprise: { organization: managed.organization, revision: managed.revision,
+            reason: "permission_denied" } }) });
+        return reply.code(403).send({ error: "client_tool_denied", event_id: requestId });
+      }
+      if (matches[0] !== "gateway.smart_dispatch") requestedPrefix = matches[0]!.split(".", 1)[0];
+    }
     if (managed && access) {
       reply.raw.setHeader("X-Gateway-Event-Id", requestId);
       if (body?.method === "tools/call") {
@@ -156,7 +178,7 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
         requestedTool = name;
         if (!name || !access.allows(name) || !grants.allows(name)) {
           const reason = name && grants.allows(name) ? "device_proof_unavailable" : "permission_denied";
-          options.auditLogger!.log({ requestId, userId: principal.userId, toolName: name ?? "gateway.unlisted",
+          options.auditLogger!.log({ requestId, userId: principal.userId, oauthClientId: principal.oauthClientId, toolName: name ?? "gateway.unlisted",
             status: "FORBIDDEN", statusCode: 403, durationMs: 0,
             enterprise: { organization: managed.organization, revision: managed.revision, reason } });
           return reply.code(403).send({ error: reason, event_id: requestId });
@@ -182,7 +204,7 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
         if (lease) listen = { lease, sample: signal => discovery.sample(reverify, token, request.log, filter, signal) };
       }
       const requestContext = {
-        requestId, userId: principal.userId, apiKeyId: principal.apiKeyId,
+        requestId, userId: principal.userId, apiKeyId: principal.apiKeyId, oauthClientId: principal.oauthClientId,
         ...(managed && { enterprise: { organization: managed.organization, revision: managed.revision } }),
         ipAddress: request.ip, userAgent: managed ? undefined : request.headers["user-agent"],
       };
@@ -202,7 +224,7 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
         : undefined;
       const view = await options.requestToolRegistryBuilder.build(principal, request.log, token,
         access ? { access, grants, requestedTool } : undefined,
-        { signal, catalogSources, list: method === "tools/list" }).catch(error => {
+        { signal, catalogSources, requestedPrefix, list: method === "tools/list" }).catch(error => {
           if (!managed && !signal.aborted) throw error;
           return undefined;
         });
@@ -210,7 +232,7 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
       if (!view || (requestedTool && !view.registry.getRouteMap().has(requestedTool))) {
         await view?.close();
         if (managed && requestedTool) {
-          options.auditLogger!.log({ requestId, userId: principal.userId, toolName: requestedTool,
+          options.auditLogger!.log({ requestId, userId: principal.userId, oauthClientId: principal.oauthClientId, toolName: requestedTool,
             status: "ERROR", statusCode: 503, durationMs: 0,
             enterprise: { organization: managed.organization, revision: managed.revision, reason: "upstream_unavailable" } });
         }
@@ -231,10 +253,28 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
           });
         }
         const accessPolicy = discovery.policy(view.activeCustomPrefixes);
+        const clientGate = clients && {
+          needsApproval: (name: string) => executionMode(principal, name) === "ask",
+          approve: (name: string, args: Record<string, unknown>) => clients.approve(principal, name, args),
+          async check(name: string) {
+            const latest = await reverify().catch(() => { throw forbidden(); });
+            if (principal.clientPolicy?.revision !== latest.clientPolicy?.revision) throw forbidden();
+            const current = await GatewayDiscovery.forRequest({
+              config: options.config, requestToolRegistryBuilder: options.requestToolRegistryBuilder,
+              smartDispatch: !!options.jevVirtualRouter,
+            }, latest, delimiter, false);
+            if (!current.policy(view.activeCustomPrefixes).allows(name)) throw forbidden();
+            const route = view.registry.getRouteMap().get(name);
+            const signature = route && view.personalSignatures?.get(route.upstreamId);
+            if (signature && latest.clientPolicy && latest.clientPolicy.rules.get(name)?.signature !== signature) {
+              throw forbidden();
+            }
+          },
+        };
         await serveMcpRequest(request, reply, signal, modern => createGatewayServer(
           view.registry, accessPolicy, undefined, options.auditLogger, requestContext,
           options.jevGuardrail, options.jevVirtualRouter, contracts,
-          { delimiter, signal, elicit, tasks: modern ? tasks : undefined, ...(managed ? { managed } : {}) },
+          { delimiter, signal, elicit, clientGate, tasks: modern ? tasks : undefined, ...(managed ? { managed } : {}) },
         ));
       });
     } finally {

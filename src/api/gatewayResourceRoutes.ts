@@ -1,4 +1,5 @@
 import type { GatewayConfig } from "../config/upstreamConfig.js";
+import { z } from "zod";
 import { enterpriseAccess } from "../domain/enterpriseAccess.js";
 import type { FastifyInstance, FastifyRequest } from "fastify";
 import { matchesToolPattern } from "../auth/scopeGuard.js";
@@ -38,6 +39,14 @@ export function registerGatewayResourceRoutes(
       }
       throw error;
     }
+  });
+
+  app.get("/api/v1/keys/options", async (request, reply) => {
+    const userId = await authenticatedUserId(request);
+    if (!userId) return reply.code(401).send({ error: "Unauthorized" });
+    if (config && enterpriseAccess(config, userId)?.organization) return reply.code(403).send({ error: "managed_account" });
+    const permissions = await apiKeys.permissions(userId) as {tools:string[];customToolPatterns?:string[]};
+    return {patterns: [...new Set([...permissions.tools,...(permissions.customToolPatterns ?? [])])]};
   });
 
   app.get("/api/v1/keys", async (request, reply) => {
@@ -97,6 +106,19 @@ export function registerGatewayResourceRoutes(
     const userId = await authenticatedUserId(request);
     if (!userId) return reply.code(401).send({ error: "Unauthorized" });
     return upstreams.list(userId);
+  });
+
+  app.put("/api/v1/upstreams/:id", async (request, reply) => {
+    const userId = await authenticatedUserId(request);
+    if (!userId) return reply.code(401).send({ error: "Unauthorized" });
+    if (config && enterpriseAccess(config, userId)?.organization) return reply.code(403).send({ error: "managed_account" });
+    const parsed = z.object({ description: z.string().trim().max(255) }).strict().safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: "invalid_request" });
+    const { id } = request.params as { id: string };
+    if (!await upstreams.describe(userId, id, parsed.data.description)) {
+      return reply.code(404).send({ error: "Custom MCP upstream not found" });
+    }
+    return reply.code(204).send();
   });
 
   app.delete("/api/v1/upstreams/:id", async (request, reply) => {

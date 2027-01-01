@@ -1,5 +1,10 @@
+import type { ClientPolicy } from "../domain/clientPolicy.js";
+
 export interface AuthenticatedPrincipal {
   userId: string;
+  /** Only the verified IAM access token supplies this value. */
+  oauthClientId?: string | undefined;
+  clientPolicy?: ClientPolicy | undefined;
   apiKeyId?: string | undefined;
   systemRole: string;
   scopes: string[];

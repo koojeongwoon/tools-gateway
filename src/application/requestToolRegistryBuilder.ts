@@ -47,6 +47,9 @@ export interface RegistryOptions {
   refresh?: boolean | undefined;
   list?: boolean;
   catalogSources?: ReadonlySet<string> | undefined;
+  // A mixed subscription can also request independently published resources or prompts.
+  additionalCatalogSources?: ReadonlySet<string> | undefined;
+  requestedPrefix?: string | undefined;
   onlySource?: string;
 }
 
@@ -87,6 +90,13 @@ export class RequestToolRegistryBuilder {
     options: RegistryOptions = {},
   ): Promise<RequestToolRegistry> {
     options.signal?.throwIfAborted();
+    const prefixes = principal?.clientPolicy && !options.catalogSources
+      ? new Set([...principal.clientPolicy.rules.keys()].map(name => name.split(".", 1)[0]!))
+      : undefined;
+    if (prefixes?.size === 0 && !options.additionalCatalogSources?.size) return sharedRegistry(this.baseRegistry);
+    const permitted = (source: { id: string; toolPrefix: string }) =>
+      (!prefixes || prefixes.has(source.toolPrefix) || options.additionalCatalogSources?.has(source.id))
+      && (!options.requestedPrefix || source.toolPrefix === options.requestedPrefix);
     if (!options.catalogSources && (options.refresh || options.list)) {
       await this.baseRegistry.refreshIfDue();
       options.signal?.throwIfAborted();
@@ -96,7 +106,7 @@ export class RequestToolRegistryBuilder {
     }
 
     const sources = options.onlySource ? new Set([options.onlySource]) : options.catalogSources;
-    const candidates = this.delegatedUpstreams.filter(source => !sources || sources.has(source.id));
+    const candidates = this.delegatedUpstreams.filter(source => permitted(source) && (!sources || sources.has(source.id)));
     const delegated = restrictions ? candidates.filter(upstream =>
       (!restrictions.requestedTool || restrictions.requestedTool.startsWith(upstream.toolPrefix + "."))
       && restrictions.access.allowDelegation(upstream, restrictions.grants)) : candidates;
@@ -110,7 +120,7 @@ export class RequestToolRegistryBuilder {
       if (!personalIds) customUpstreams = await this.customUpstreams.list(principal.userId);
       else if (personalIds.length) customUpstreams = await this.customUpstreams.list(principal.userId, personalIds);
     }
-    const enabled = customUpstreams.filter(upstream => upstream.isEnabled && upstream.toolPrefix !== "gateway"
+    const enabled = customUpstreams.filter(upstream => permitted(upstream) && upstream.isEnabled && upstream.toolPrefix !== "gateway"
       && !this.configured.some(s => s.id === upstream.id || s.toolPrefix === upstream.toolPrefix)
       && (!sources || sources.has(upstream.id))
       && (!restrictions || restrictions.access.allowCustom(upstream.toolPrefix)));

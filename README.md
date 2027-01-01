@@ -29,6 +29,15 @@ Vault -> ESO -> Gateway environment -> upstream Authorization header
 - Gateway Service는 `ClusterIP`를 유지하고 `/mcp`만 인증이 강제된 Traefik Ingress로 공개합니다.
 - 도구 조회와 실행, 취소, 진행률을 중개합니다. 대시보드의 **MCP 공개 설정**에서 서버별 리소스와 프롬프트를 자동 탐색하고 공개할 항목을 선택할 수 있습니다. [설정과 권한, 구독 및 메모리 한도](docs/mcp-gateway.md)를 참고하세요.
 
+### 관리 콘솔과 도구 실행 권한
+
+SSO 로그인 후 `/`에서 **클라이언트 → MCP 서버 → 도구** 순으로 실행 권한을 관리합니다.
+시스템 관리자는 **메뉴별 권한**에서 역할별 생성·조회·수정·삭제를 설정합니다.
+화면에 메뉴가 표시되는 조건과 관리 API가 허용되는 조건은 같은 권한표를 사용합니다.
+
+**첫 등록 전에는 기존 권한이 유지됩니다.** 개인 또는 조직이 첫 클라이언트를 등록하는 순간 해당 범위는 명시적으로 허용한 도구만 사용할 수 있습니다.
+미등록 클라이언트와 새 도구는 차단됩니다. [등록 순서와 승인 방법, 운영 전환 안내](docs/gateway-access.md)를 참고하세요.
+
 ### MCP 클라이언트 호환성
 
 `POST /mcp`에서 두 가지 연결 방식을 함께 지원합니다. SDK가 요청 본문과 HTTP 헤더를 검증하고 요청마다 독립된 서버를 구성합니다.
@@ -80,9 +89,9 @@ Redis Stream 사용자 이벤트는 `auth:events`의 `data` 필드에 아래 JSO
 ```
 
 `USER_DISABLED`와 `USER_DELETED`는 사용자와 API Key를 비활성화하고 Redis 인증
-캐시를 제거합니다. API Key 인증이 활성화되면 `/mcp`는 정확한 Bearer 토큰을
-요구하며 `user_tool_permissions`와 키의 `tool:<pattern>` scope를 모두 만족하는
-도구만 노출하고 호출합니다. 예: `knowledge.query`, `knowledge.*`.
+캐시를 제거합니다. `POST /mcp`는 IAM OAuth Bearer 토큰을 요구합니다. 콘솔에서 발급한
+API 키로 이 경로에 로그인할 수 없습니다. 도구 조회와 실행에는 전역 정책, 계정의 도구 패턴,
+조직 제한과 등록한 OAuth 클라이언트의 개별 도구 권한을 모두 적용합니다.
 
 Tool 권한은 MCP annotation의 `readOnlyHint`나 도구 이름의 동사를 해석하지 않습니다.
 Gateway 권한은 “누가 어떤 Tool을 호출할 수 있는가”만 제어합니다. Tool 인자에 담긴

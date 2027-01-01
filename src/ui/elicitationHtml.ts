@@ -119,9 +119,9 @@ function editor(initial) {
     const dirty = saved.form !== form.checked || hosts.join('\n') !== saved.domains.join('\n');
     if (dirty) unsaved.add(box); else unsaved.delete(box);
     const invalid = hosts.length > 16 || hosts.some(h => h.length > 253);
-    save.disabled = busy || !dirty || invalid;
+    save.disabled = busy || !dirty || invalid || !!document.documentElement.dataset.readonly;
     reset.disabled = busy || !dirty;
-    form.disabled = domains.disabled = busy;
+    form.disabled = domains.disabled = busy || !!document.documentElement.dataset.readonly;
     status.textContent = invalid ? '도메인은 253자 이내로 최대 16개까지 입력하세요.' : note || (dirty ? '저장 전 변경 사항이 있습니다.' :
       saved.changed ? '연결 정보가 바뀌어 기존 설정이 중지됐습니다.' :
       '확인 폼 ' + (saved.form ? '허용' : '차단') + ' · 외부 링크 ' + (saved.domains.length ? saved.domains.length + '곳 허용' : '차단'));
