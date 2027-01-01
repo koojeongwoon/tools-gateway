@@ -11,12 +11,25 @@ const messages: Record<string, string> = {
   invalid_request: "입력한 값과 필수 항목을 확인하세요.",
   inventory_busy: "도구 목록을 확인 중입니다. 잠시 후 다시 시도하세요.",
   access_unavailable: "권한을 확인할 수 없습니다. 잠시 후 다시 시도하세요.",
+  managed_account: "이 계정의 설정은 조직 정책에서 관리합니다.",
+  unknown_server: "서버가 삭제되었거나 관리 권한이 없습니다. 목록을 새로고침하세요.",
+  version_conflict: "다른 곳에서 설정이 변경됐습니다. 변경을 되돌리고 최신 설정을 확인하세요.",
+  catalog_changed: "서버의 항목이 바뀌었습니다. 변경을 되돌리고 다시 탐색하세요.",
+  scan_busy: "다른 탐색이 진행 중입니다. 잠시 후 다시 시도하세요.",
+  selection_limit:
+    "서버별로 종류당 128개까지 공개할 수 있습니다. 공용과 개인은 각각 최대 16개 서버, 총 256개 항목까지 지원합니다.",
+  invalid_selection: "공개 이름이 겹치는 항목이 있습니다. 선택을 확인하세요.",
+  invalid_domain: "허용할 도메인을 확인하세요. 경로, IP 주소, 와일드카드는 사용할 수 없습니다.",
+  task_unavailable: "작업이 만료됐거나 현재 권한으로 접근할 수 없습니다.",
+  mcp_required: "MCP를 연결한 뒤 다시 시도하세요.",
+  mcp_busy: "MCP 연결을 처리하고 있습니다. 잠시 후 다시 시도하세요.",
+  organization_access_denied: "이 조직을 조회할 권한이 없습니다.",
   "Reserved MCP prefix": "이미 사용 중이거나 예약된 접두사입니다.",
 };
 export class ResponseError extends Error {
   constructor(
     readonly status: number,
-    key: string,
+    readonly key: string,
   ) {
     super(
       messages[key] ??
@@ -51,7 +64,7 @@ export const explain = (error: unknown) =>
   error instanceof ResponseError
     ? error.message
     : "서버에 연결할 수 없습니다. 다시 시도하기 전에 저장 상태를 확인하세요.";
-export function useData<T>(path: string, poll = false) {
+export function useData<T>(path: string, poll = false, body?: object) {
   const [data, set] = useState<T>();
   const [error, fail] = useState("");
   const [revision, reload] = useState(0);
@@ -62,8 +75,7 @@ export function useData<T>(path: string, poll = false) {
     fail("");
     async function read() {
       try {
-        const tools = path === "access/tools";
-        const result = await api<T>(path, tools ? "POST" : "GET", tools ? {} : undefined, controller.signal);
+        const result = await api<T>(path, body ? "POST" : "GET", body, controller.signal);
         if (!controller.signal.aborted) {
           set(result);
           fail("");
@@ -82,7 +94,7 @@ export function useData<T>(path: string, poll = false) {
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [path, revision, poll]);
+  }, [path, revision, poll, body]);
   return { data, error, reload: () => reload((n) => n + 1) };
 }
 
@@ -92,7 +104,7 @@ export interface PageProps {
   focus: string;
   selectClient(id: string): void;
   dirty(value: boolean): void;
-  go(menu: Menu): void;
+  go(menu: Menu, server?: string): void;
   refresh(): void;
   run(operation: () => Promise<void>, success?: string, menu?: Menu): void;
 }

@@ -1,7 +1,7 @@
 import { sessionCookie } from "./sessionCookie.js";
 import type { FastifyInstance } from "fastify";
 import type { Pool } from "pg";
-import { ENTERPRISE_HTML } from "../ui/enterpriseHtml.js";
+import { CONSOLE_HTML } from "../ui/consoleHtml.js";
 import { z } from "zod";
 import type { GatewaySession } from "../auth/oauthSession.js";
 import type { GatewayConfig } from "../config/upstreamConfig.js";
@@ -67,7 +67,7 @@ export function registerEnterpriseRoutes(app: FastifyInstance, options: Options)
     const id = sessionCookie(request.headers.cookie);
     const session = id ? await options.resolveSession(id) : undefined;
     if (!session || session.tenantId !== options.tenant) return reply.redirect("/api/v1/auth/login");
-    return reply.type("text/html; charset=utf-8").send(ENTERPRISE_HTML);
+    return reply.type("text/html; charset=utf-8").send(CONSOLE_HTML);
   });
   app.post("/api/v1/enterprise/overview", { bodyLimit: 1024 }, async (request, reply) => {
     reply.header("cache-control", "no-store");
