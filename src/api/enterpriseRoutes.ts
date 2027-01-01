@@ -22,7 +22,7 @@ export class EnterpriseReader {
       `SELECT l.request_id AS event_id, l.user_id, l.tool_name, l.status, l.created_at,
               l.enterprise_context->>'revision' AS revision, l.enterprise_context->>'reason' AS reason
          FROM tool_usage_logs l JOIN users u ON u.id=l.user_id
-        WHERE u.tenant_id=$1 AND l.enterprise_context IS NOT NULL
+        WHERE u.tenant_id=$1 AND l.enterprise_context IS NOT NULL AND l.elicitation_context IS NULL
           AND l.enterprise_context->>'organization'=$2
           AND ($3::text IS NULL OR l.user_id=$3) AND ($4::text IS NULL OR l.request_id=$4)
         ORDER BY l.created_at DESC, l.id DESC LIMIT 50`,

@@ -61,6 +61,33 @@ describe("AuditLogger (In-Memory Queue Buffer, Traceability & Graceful Flush)", 
     logger.stop();
   });
 
+  it("bounds confirmation events even while a database write is blocked", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    mockPool.query.mockImplementationOnce(() => gate);
+    const logger = new AuditLogger(mockPool, { batchSize: 1, maxQueueSize: 2 });
+    const fallback = vi.spyOn(fs, "appendFileSync").mockImplementation(() => {});
+    const exists = vi.spyOn(fs, "existsSync").mockReturnValue(true);
+    const entry: ToolAuditLogEntry = {
+      userId: "user", toolName: "docs.save", status: "SUCCESS", statusCode: 202, durationMs: 0,
+      elicitation: { decision: "requested", round: 1, method: "tools/call", mode: "form" },
+    };
+    try {
+      for (let i = 0; i < 4; i++) logger.log(entry);
+      expect(mockPool.query).toHaveBeenCalledOnce();
+      expect(fallback).toHaveBeenCalledOnce();
+      expect(String(fallback.mock.calls[0]?.[1])).toContain('"decision":"requested"');
+      release();
+      await vi.waitFor(() => expect(mockPool.query).toHaveBeenCalledTimes(2));
+      expect(mockPool.query.mock.calls[1][1]).toHaveLength(34);
+    } finally {
+      release();
+      logger.stop();
+      fallback.mockRestore();
+      exists.mockRestore();
+    }
+  });
+
   it("should flush remaining logs on timer interval", async () => {
     const logger = new AuditLogger(mockPool as Pool, {
       batchSize: 10,

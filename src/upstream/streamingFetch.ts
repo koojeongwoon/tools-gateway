@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { boundResponse, catalogResponseLimit } from "./catalogLimits.js";
 import { randomUUID } from "node:crypto";
@@ -8,18 +9,25 @@ const LARGE = 1024 * 1024;
 type FetchInput = string | URL | Request;
 type Send = Parameters<StreamableHTTPClientTransport["send"]>;
 
+// Static transports serve different callers concurrently. Scope the response
+// budget to the SDK call without retaining a user, arguments or a connection.
+const interacting = new AsyncLocalStorage<true>();
+export function withInputResponseLimit<T>(operation: () => Promise<T>) {
+  return interacting.run(true, operation);
+}
+
 /**
  * The SDK already serialized the JSON-RPC message. Give undici a pull-based
  * UTF-8 body instead of allocating a second full-sized byte array on POST.
  */
 export function upstreamFetch(input: FetchInput, init?: RequestInit): Promise<Response> {
   const json = init?.body;
-  const limit = init?.method === "POST" && catalogResponseLimit(json);
-  if (limit) return fetch(input, init).then(response => boundResponse(response, limit));
-  if (typeof json !== "string" || json.length < LARGE || init?.method !== "POST") {
-    return fetch(input, init);
-  }
-  return sendParts(input, init, [json]);
+  if (typeof json !== "string" || init?.method !== "POST") return fetch(input, init);
+  // The modern SDK includes a capabilities envelope even on ordinary calls.
+  // Do not infer the budget from serialized arguments or shared headers.
+  const limit = catalogResponseLimit(json) ?? (interacting.getStore() ? 3 * LARGE : 0);
+  const request = json.length < LARGE ? fetch(input, init) : sendParts(input, init, [json]);
+  return limit ? request.then(response => boundResponse(response, limit)) : request;
 }
 
 function sendParts(input: FetchInput, init: RequestInit, parts: string[]) {

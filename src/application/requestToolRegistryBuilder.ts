@@ -4,6 +4,7 @@ import type { ToolRegistry } from "../domain/toolRegistry.js";
 import type { UpstreamConnection } from "../domain/upstreamConnection.js";
 import { validateSafeEndpointUrl } from "../policy/urlValidator.js";
 
+import { catalogServer } from "../domain/catalogPublication.js";
 import type { EnterpriseAccess } from "../domain/enterpriseAccess.js";
 import type { ToolAccessPolicy } from "../domain/toolAccessPolicy.js";
 
@@ -15,6 +16,7 @@ export interface RequestLogger {
 export interface RequestToolRegistry {
   registry: ToolRegistry;
   activeCustomPrefixes: readonly string[];
+  personalSignatures?: ReadonlyMap<string, string>;
   close(): Promise<void>;
 }
 
@@ -117,6 +119,7 @@ export class RequestToolRegistryBuilder {
     const registry = this.baseRegistry.clone();
     const connections: UpstreamConnection[] = [];
     const activeCustomPrefixes: string[] = [];
+    const personalSignatures = new Map<string, string>();
 
     const scope = { ...options, principal, subjectToken, revision: restrictions?.access.revision };
     let closing: Promise<void> | undefined;
@@ -140,10 +143,11 @@ export class RequestToolRegistryBuilder {
         if (connection) {
           connections.push(connection);
           activeCustomPrefixes.push(upstream.toolPrefix);
+          personalSignatures.set(upstream.id, catalogServer(customConfig(upstream), true, upstream.updatedAt).signature);
         }
       }
       options.signal?.throwIfAborted();
-      return { registry, activeCustomPrefixes: Object.freeze(activeCustomPrefixes), close };
+      return { registry, activeCustomPrefixes: Object.freeze(activeCustomPrefixes), personalSignatures, close };
     } catch (error) {
       await close().catch(() => logger.warn({}, "Could not close upstream connections"));
       throw error;

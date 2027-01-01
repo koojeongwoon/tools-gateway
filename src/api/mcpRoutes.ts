@@ -1,3 +1,5 @@
+import { fitsInputBudget, ticketPattern } from "../domain/elicitation.js";
+import type { ElicitationRelay } from "../application/elicitation.js";
 import { randomUUID } from "node:crypto";
 import { currentGrants } from "../domain/enterpriseAccess.js";
 import type { CatalogReader } from "../application/catalogManagement.js";
@@ -24,6 +26,7 @@ export interface McpRoutesOptions {
   config: GatewayConfig;
   subscriptions?: CatalogSubscriptions;
   catalogReader?: CatalogReader;
+  elicitation?: ElicitationRelay;
   oauthConfig: McpOAuthConfig;
   oauthVerifier: Pick<McpOAuthVerifier, "verify">;
   requestToolRegistryBuilder: Pick<RequestToolRegistryBuilder, "build">;
@@ -100,9 +103,19 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
     const delimiter = resolveMcpNamingDelimiter(request);
     const body = request.body as {
       method?: unknown; id?: unknown; jsonrpc?: unknown;
-      params?: { name?: unknown; uri?: unknown; requestId?: unknown; notifications?: ChangeFilter };
+      params?: { name?: unknown; uri?: unknown; requestId?: unknown; notifications?: ChangeFilter;
+        requestState?: unknown; inputResponses?: unknown };
     } | undefined;
     const method = typeof body?.method === "string" ? body.method : "";
+    const { requestState, inputResponses } = body?.params ?? {};
+    if (requestState !== undefined || inputResponses !== undefined) {
+      if (!["tools/call", "resources/read", "prompts/get"].includes(method)
+          || typeof requestState !== "string" || !ticketPattern.test(requestState)
+          || !inputResponses || typeof inputResponses !== "object" || Array.isArray(inputResponses)
+          || !fitsInputBudget(inputResponses)) {
+        return reply.code(400).send({ error: "invalid_input" });
+      }
+    }
     const needsCatalog = catalogMethods.has(method) || method === "server/discover" ||
       method === "initialize" || method === "subscriptions/listen";
     const discovery = await GatewayDiscovery.forRequest({
@@ -191,13 +204,15 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
           ...(managed && { enterprise: { organization: managed.organization, revision: managed.revision } }),
           ipAddress: request.ip, userAgent: managed ? undefined : request.headers["user-agent"],
         };
+        const elicit = options.elicitation?.bind({ principal, context: requestContext, verify: reverify,
+          personalSignatures: view.personalSignatures });
         if (catalogRequest) {
           const service = new CatalogService(view.registry, catalog,
             new ToolInvocationContext({ requestContext, auditLogger: options.auditLogger }),
             async binding => discovery.recheck(await reverify(), binding));
           return await serveMcpRequest(request, reply, signal, modern => {
             const server = protocol(modern);
-            registerCatalogHandlers(server, service, signal);
+            registerCatalogHandlers(server, service, signal, elicit);
             return server;
           });
         }
@@ -205,7 +220,7 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
         await serveMcpRequest(request, reply, signal, () => createGatewayServer(
           view.registry, accessPolicy, undefined, options.auditLogger, requestContext,
           options.jevGuardrail, options.jevVirtualRouter, contracts,
-          { delimiter, signal, ...(managed ? { managed } : {}) },
+          { delimiter, signal, elicit, ...(managed ? { managed } : {}) },
         ));
       });
     } finally {

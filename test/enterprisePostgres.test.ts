@@ -53,7 +53,7 @@ describe.skipIf(!url)("enterprise context in PostgreSQL", () => {
     const logger = new AuditLogger(pool, { flushIntervalMs: 60000 });
     try {
       await admin.query("CREATE SCHEMA " + schema);
-      for (const version of [1, 2, 3, 6, 7, 9, 13, 16]) {
+      for (const version of [1, 2, 3, 6, 7, 9, 13, 16, 18]) {
         await pool.query(migrations.find(m => m.version === version)!.sql);
       }
       await pool.query("INSERT INTO users(id,email,name,tenant_id) VALUES ('a','a@example.invalid','A','t'),('b','b@example.invalid','B','t')");
@@ -64,7 +64,11 @@ describe.skipIf(!url)("enterprise context in PostgreSQL", () => {
       logger.log({ ...entry, requestId: randomUUID(), userId: "b", enterprise: { organization: "one", revision: 2 } });
       logger.log({ ...entry, requestId: randomUUID(), enterprise: { organization: "two", revision: 3 } });
       logger.log({ ...entry, requestId: randomUUID() });
+      logger.log({ ...entry, requestId: event, enterprise: { organization: "one", revision: 2 },
+        elicitation: { decision: "accept", method: "tools/call", round: 1, mode: "form" } });
       await logger.flush();
+      expect((await pool.query("SELECT elicitation_context FROM tool_usage_logs WHERE elicitation_context IS NOT NULL"))
+        .rows).toEqual([{ elicitation_context: { decision: "accept", method: "tools/call", round: 1, mode: "form" } }]);
       const reader = new EnterpriseReader(pool);
       const rows = await reader.events("t", "one");
       expect(rows).toHaveLength(2);
