@@ -14,6 +14,8 @@ export function catalogResponseLimit(body: BodyInit | null | undefined) {
   if (index < 0) return;
   const method = start.slice(index + 10, start.indexOf('"', index + 10));
   if (metadataMethods.has(method)) return metadataBytes;
+  if (method === "tasks/get") return 512 * 1024;
+  if (method === "tasks/update" || method === "tasks/cancel") return 32 * 1024;
   if (contentMethods.has(method)) return 3 * 1024 * 1024;
 }
 

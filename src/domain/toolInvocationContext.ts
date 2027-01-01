@@ -50,7 +50,7 @@ export class ToolInvocationContext {
 
       if (this.auditLogger && this.requestContext?.userId) {
         const isError = (result as any)?.isError === true;
-        const pending = (result as { resultType?: string })?.resultType === "input_required";
+        const pending = ["input_required", "task"].includes((result as { resultType?: string })?.resultType ?? "");
         const resultJson = pending ? "{}" : JSON.stringify(result ?? {});
         const responseBytes = Buffer.byteLength(resultJson, "utf8");
         const outputTokens = estimateTokens(resultJson);

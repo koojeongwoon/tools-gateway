@@ -17,24 +17,39 @@ export class RemoteCatalogProbe implements CatalogProbe {
     private readonly validate = validateSafeEndpointUrl,
   ) {}
 
-  async scan({ upstream, personal }: CatalogServer, actor: CatalogActor, signal: AbortSignal): Promise<Scan> {
+  private async open({ upstream, personal }: CatalogServer, actor: CatalogActor, signal: AbortSignal) {
+    signal.throwIfAborted();
+    let headers: Record<string, string> = {};
+    if (personal) {
+      await this.validate(upstream.endpoint);
+      signal.throwIfAborted();
+      const credentials = await this.custom.getDecryptedAuthValue(actor.userId, upstream.toolPrefix, upstream.id);
+      if (!credentials) throw new Error("Unknown personal source");
+      headers = authorizationHeaders(credentials);
+    } else if (upstream.auth.mode === "gateway-delegation") {
+      if (!actor.token || !this.delegation) return;
+      const token = await this.delegation.exchange(actor.token, upstream.auth, signal);
+      headers.Authorization = "Bearer " + token;
+    }
+    return RemoteMcpConnection.connect(upstream, headers, undefined, signal, true);
+  }
+
+  async tasks(server: CatalogServer, actor: CatalogActor, signal: AbortSignal): Promise<ScanStatus> {
+    let connection: RemoteMcpConnection | undefined;
+    try {
+      connection = await this.open(server, actor, signal);
+      if (!connection) return "login";
+      return connection.tasks ? "ok" : "unsupported";
+    } catch (error) { return failure(error); }
+    finally { await connection?.close().catch(() => {}); }
+  }
+
+  async scan(server: CatalogServer, actor: CatalogActor, signal: AbortSignal): Promise<Scan> {
     const scan: Scan = { resource: "unsupported", prompt: "unsupported", entries: [] };
     let connection: RemoteMcpConnection | undefined;
     try {
-      signal.throwIfAborted();
-      let headers: Record<string, string> = {};
-      if (personal) {
-        await this.validate(upstream.endpoint);
-        signal.throwIfAborted();
-        const credentials = await this.custom.getDecryptedAuthValue(actor.userId, upstream.toolPrefix, upstream.id);
-        if (!credentials) throw new Error("Unknown personal source");
-        headers = authorizationHeaders(credentials);
-      } else if (upstream.auth.mode === "gateway-delegation") {
-        if (!actor.token || !this.delegation) return { ...scan, resource: "login", prompt: "login" };
-        const token = await this.delegation.exchange(actor.token, upstream.auth, signal);
-        headers.Authorization = "Bearer " + token;
-      }
-      connection = await RemoteMcpConnection.connect(upstream, headers, undefined, signal, true);
+      connection = await this.open(server, actor, signal);
+      if (!connection) return { ...scan, resource: "login", prompt: "login" };
       if (connection.capabilities.resource) {
         try {
           const resources = await connection.listResources({ signal });

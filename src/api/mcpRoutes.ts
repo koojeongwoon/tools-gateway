@@ -1,3 +1,5 @@
+import type { TaskRelay } from "../application/taskRelay.js";
+import type { GatewayTasks } from "../server/tasks.js";
 import { fitsInputBudget, ticketPattern } from "../domain/elicitation.js";
 import type { ElicitationRelay } from "../application/elicitation.js";
 import { randomUUID } from "node:crypto";
@@ -27,6 +29,7 @@ export interface McpRoutesOptions {
   subscriptions?: CatalogSubscriptions;
   catalogReader?: CatalogReader;
   elicitation?: ElicitationRelay;
+  tasks?: TaskRelay;
   oauthConfig: McpOAuthConfig;
   oauthVerifier: Pick<McpOAuthVerifier, "verify">;
   requestToolRegistryBuilder: Pick<RequestToolRegistryBuilder, "build">;
@@ -108,7 +111,12 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
     } | undefined;
     const method = typeof body?.method === "string" ? body.method : "";
     const { requestState, inputResponses } = body?.params ?? {};
-    if (requestState !== undefined || inputResponses !== undefined) {
+    if (method === "tasks/update") {
+      if (requestState !== undefined || !inputResponses || typeof inputResponses !== "object"
+        || Array.isArray(inputResponses) || !fitsInputBudget(inputResponses)) {
+        return reply.code(400).send({ error: "invalid_input" });
+      }
+    } else if (requestState !== undefined || inputResponses !== undefined) {
       if (!["tools/call", "resources/read", "prompts/get"].includes(method)
           || typeof requestState !== "string" || !ticketPattern.test(requestState)
           || !inputResponses || typeof inputResponses !== "object" || Array.isArray(inputResponses)
@@ -173,7 +181,17 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
         const lease = subscriptions.acquire(principal.userId);
         if (lease) listen = { lease, sample: signal => discovery.sample(reverify, token, request.log, filter, signal) };
       }
-      const protocol = (modern: boolean) => createGatewayProtocolServer(modern && canListen, catalog);
+      const requestContext = {
+        requestId, userId: principal.userId, apiKeyId: principal.apiKeyId,
+        ...(managed && { enterprise: { organization: managed.organization, revision: managed.revision } }),
+        ipAddress: request.ip, userAgent: managed ? undefined : request.headers["user-agent"],
+      };
+      const tasks: GatewayTasks | undefined = options.tasks ? { relay: options.tasks, actor: {
+        principal, token, context: requestContext, signal, log: request.log, verify: reverify,
+        modes: { form: false, url: false },
+      } } : undefined;
+      const protocol = (modern: boolean) => createGatewayProtocolServer(modern && canListen, catalog,
+        modern ? tasks : undefined);
       const catalogRequest = catalogMethods.has(method) && (method.startsWith("resources/")
         ? catalog.resources.length > 0 : catalog.prompts.length > 0);
       if (!catalogRequest && method !== "tools/list" && method !== "tools/call") {
@@ -199,11 +217,7 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
         return reply.code(503).send({ error: "upstream_unavailable", event_id: requestId });
       }
       await withRegistry(view, signal, request, async () => {
-        const requestContext = {
-          requestId, userId: principal.userId, apiKeyId: principal.apiKeyId,
-          ...(managed && { enterprise: { organization: managed.organization, revision: managed.revision } }),
-          ipAddress: request.ip, userAgent: managed ? undefined : request.headers["user-agent"],
-        };
+        if (tasks) tasks.actor.personalSignatures = view.personalSignatures;
         const elicit = options.elicitation?.bind({ principal, context: requestContext, verify: reverify,
           personalSignatures: view.personalSignatures });
         if (catalogRequest) {
@@ -217,10 +231,10 @@ export function registerMcpRoutes(app: FastifyInstance, options: McpRoutesOption
           });
         }
         const accessPolicy = discovery.policy(view.activeCustomPrefixes);
-        await serveMcpRequest(request, reply, signal, () => createGatewayServer(
+        await serveMcpRequest(request, reply, signal, modern => createGatewayServer(
           view.registry, accessPolicy, undefined, options.auditLogger, requestContext,
           options.jevGuardrail, options.jevVirtualRouter, contracts,
-          { delimiter, signal, elicit, ...(managed ? { managed } : {}) },
+          { delimiter, signal, elicit, tasks: modern ? tasks : undefined, ...(managed ? { managed } : {}) },
         ));
       });
     } finally {

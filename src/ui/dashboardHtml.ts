@@ -122,6 +122,12 @@ export const DASHBOARD_HTML = `<!DOCTYPE html>
         <a style="color:var(--accent)" href="/elicitation">사용자 입력 설정 열기 →</a>
       </section>
 
+      <section class="card" id="tasks-panel">
+        <h2>MCP Tasks</h2>
+        <p style="font-size:.85rem;color:#9caec3;margin-bottom:.8rem">내 비동기 작업을 확인하거나 취소하고, 서버별 Tasks 허용 여부를 관리합니다.</p>
+        <a style="color:var(--accent)" href="/tasks">작업 관리 열기 →</a>
+      </section>
+
       <!-- Permissions / Available Tools -->
       <section class="card">
         <h2>📦 사용 가능한 MCP 도구 & 권한</h2>

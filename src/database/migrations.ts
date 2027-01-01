@@ -410,4 +410,30 @@ CREATE TABLE mcp_elicitation_policies (
 CREATE INDEX mcp_elicitation_custom ON mcp_elicitation_policies(custom_id) WHERE personal;
 `,
   },
+  {
+    version: 19,
+    name: "mcp_tasks",
+    sql: `
+ALTER TABLE mcp_elicitation_policies ADD COLUMN tasks BOOLEAN;
+CREATE TABLE mcp_tasks (
+  id UUID PRIMARY KEY, tenant_id VARCHAR(100) NOT NULL,
+  owner_id VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  source_id TEXT NOT NULL, prefix TEXT NOT NULL, tool TEXT NOT NULL,
+  signature CHAR(64) NOT NULL, modes JSONB NOT NULL,
+  remote JSONB, status TEXT NOT NULL DEFAULT 'creating'
+    CHECK (status IN ('creating','working','input_required','completed','failed','cancelled')),
+  progress SMALLINT CHECK (progress BETWEEN 0 AND 100),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  checked_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  lease UUID, lease_until TIMESTAMPTZ,
+  CHECK ((remote IS NULL) = (status = 'creating')),
+  CHECK (octet_length(tool) <= 1024 AND octet_length(source_id) <= 512 AND octet_length(prefix) <= 512)
+);
+CREATE INDEX mcp_tasks_owner ON mcp_tasks(tenant_id,owner_id,created_at DESC);
+CREATE INDEX mcp_tasks_expiry ON mcp_tasks(expires_at);
+CREATE INDEX mcp_tasks_active ON mcp_tasks(tenant_id,source_id,owner_id)
+  WHERE status IN ('creating','working','input_required');
+`,
+  },
 ];
