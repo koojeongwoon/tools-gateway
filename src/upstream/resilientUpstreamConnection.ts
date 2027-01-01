@@ -1,13 +1,14 @@
 import type { Interactive } from "../domain/elicitation.js";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/client";
 import { CircuitBreaker, type CircuitBreakerOptions } from "../resilience/circuitBreaker.js";
-import type { CatalogSource, Exchange, ListOptions, UpstreamConnection } from "../domain/upstreamConnection.js";
+import type { CatalogSource, Exchange, ListOptions, TaskSource, UpstreamConnection } from "../domain/upstreamConnection.js";
 
 export class ResilientUpstreamConnection implements UpstreamConnection {
   readonly id: string;
   readonly toolPrefix: string;
   readonly breaker: CircuitBreaker;
   readonly catalog?: CatalogSource;
+  readonly tasks?: TaskSource;
 
   constructor(
     private readonly inner: UpstreamConnection,
@@ -16,6 +17,12 @@ export class ResilientUpstreamConnection implements UpstreamConnection {
     this.id = inner.id;
     this.toolPrefix = inner.toolPrefix;
     this.breaker = new CircuitBreaker(inner.id, breakerOptions);
+    const tasks = inner.tasks;
+    if (tasks) this.tasks = {
+      get: (id, ctx) => this.breaker.execute(() => tasks.get(id, ctx), ctx.signal),
+      update: (id, answers, ctx) => this.breaker.execute(() => tasks.update(id, answers, ctx), ctx.signal),
+      cancel: (id, ctx) => this.breaker.execute(() => tasks.cancel(id, ctx), ctx.signal),
+    };
     const source = inner.catalog;
     if (source) this.catalog = {
       listResources: ctx => this.breaker.execute(() => source.listResources(ctx), ctx.signal),

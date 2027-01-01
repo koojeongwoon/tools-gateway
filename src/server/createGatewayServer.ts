@@ -1,5 +1,7 @@
 import { AGENT_TOOL_COMMANDS, validateAgentToolsArguments, validateAgentToolsResult } from "../policy/agentToolsContract.js";
 import type { Catalog } from "../domain/catalog.js";
+import { declaresTasksExtension } from "@modelcontextprotocol/server/ext/tasks";
+import { taskExtension, type GatewayTasks } from "./tasks.js";
 import { exchangeFor } from "./exchange.js";
 import { toolPresentation } from "../domain/toolPresentation.js";
 import type { Elicit } from "../application/elicitation.js";
@@ -27,6 +29,7 @@ export type { GatewayRequestContext };
 
 export interface GatewayServerOptions {
   elicit?: Elicit | undefined;
+  tasks?: GatewayTasks | undefined;
   delimiter?: string;
   signal?: AbortSignal;
   managed?: { revision: number; organization: string; recheck(name: string): Promise<void> };
@@ -40,14 +43,14 @@ const outboundSecretLeakGuard = new OutboundSecretLeakGuard();
 const privateKnowledgeTool = /\.(?:commit_new_knowledge|review_learning_knowledge_candidate)$/;
 
 // Discovery and initialization describe the Gateway, never a user's upstreams.
-export function createGatewayProtocolServer(listChanged = false, catalog?: Catalog): McpServer {
+export function createGatewayProtocolServer(listChanged = false, catalog?: Catalog, tasks?: GatewayTasks): McpServer {
   return new McpServer(
     {
       name: "tools-gateway",
       version: "0.1.0",
       websiteUrl: "https://tools-gateway.lynply.com/",
     },
-    { capabilities: {
+    { ...(tasks && { extensions: [taskExtension(tasks)] }), capabilities: {
       tools: { listChanged },
       ...(catalog?.resources.length && { resources: { listChanged, subscribe: false } }),
       ...(catalog?.prompts.length && { prompts: { listChanged } }),
@@ -69,7 +72,7 @@ export function createGatewayServer(
   const delimiter = serverOptions?.delimiter ?? ".";
   const schemas = new ToolSchemas();
 
-  const server = createGatewayProtocolServer();
+  const server = createGatewayProtocolServer(false, undefined, serverOptions?.tasks);
 
   const invocationContext = new ToolInvocationContext({
     requestContext,
@@ -122,7 +125,9 @@ export function createGatewayServer(
         const summary = managed ? { policyRevision: managed.revision, organization: managed.organization,
           deviceProof: "unverified", externalInspection: "disabled" } : auditArguments;
         const privateInput = clientInput(ctx);
-        const confidential = privateKnowledgeTool.test(tool.publicName) || privateInput.answers !== undefined
+        const tasks = !command && route?.connection.tasks && serverOptions?.tasks && declaresTasksExtension(ctx)
+          ? serverOptions.tasks : undefined;
+        const confidential = !!tasks || privateKnowledgeTool.test(tool.publicName) || privateInput.answers !== undefined
           || privateInput.state !== undefined || privateInput.modes.form || privateInput.modes.url;
         const logArgs = confidential && !managed && !command ? { argumentCount: Object.keys(argsObj).length } : summary;
         return invocationContext.invoke(tool.publicName, logArgs, async () => {
@@ -155,8 +160,11 @@ export function createGatewayServer(
             requireInput(route);
             const rawResult = await interactive(privateInput, command ? undefined : serverOptions?.elicit, {
               id: route.upstreamId, prefix: route.connection.toolPrefix, name: tool.publicName, method: "tools/call", args: argsObj,
-            }, exchange, next => registry.call(tool.publicName, argsObj, next));
-            if (isInputRequiredResult(rawResult)) return rawResult;
+            }, exchange, next => {
+              const dispatch = (options: typeof next) => registry.call(tool.publicName, argsObj, options);
+              return tasks ? tasks.relay.start(tasks.actor, route, next, dispatch) : dispatch(next);
+            });
+            if (isInputRequiredResult(rawResult) || (tasks && rawResult.resultType === "task")) return rawResult;
             // AI Guardrail: Sanitize and redact high-entropy keys/PII from tool output
             return command ? validateAgentToolsResult(command, rawResult) : sanitizeToolResult(rawResult);
           } catch (upstreamError: any) {

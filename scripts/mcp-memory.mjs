@@ -1,6 +1,10 @@
-// Run after pnpm build with node --expose-gc scripts/mcp-memory.mjs [sessions] [--elicitation].
+// Run after pnpm build with node --expose-gc scripts/mcp-memory.mjs [sessions] [--elicitation | --tasks].
 // Loopback only. Both SDK peers run in the same heap as the Gateway.
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { TasksExtension, InMemoryTaskStore } from "@modelcontextprotocol/server/ext/tasks";
+import { TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
+import { TaskRelay } from "../dist/src/application/taskRelay.js";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import Fastify from "fastify";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
@@ -17,6 +21,8 @@ import { requestConnections } from "../dist/src/upstream/requestConnections.js";
 const total = Number(process.argv[2] ?? 1000);
 assert(Number.isSafeInteger(total) && total >= 100);
 const interactive = process.argv.includes("--elicitation");
+const tasks = process.argv.includes("--tasks");
+assert(!(tasks && interactive), "Choose one request mode at a time");
 const tickets = new Map();
 let asked = 0, answered = 0, inputProgress = 0;
 const relay = new ElicitationRelay("test", {
@@ -42,9 +48,37 @@ const listen = async app => new URL("/mcp", await app.listen({ host: "127.0.0.1"
 let created = 0, collected = 0, probes = 0, lists = 0, progress = 0, calls = 0, listens = 0;
 const freed = new FinalizationRegistry(() => { collected++; });
 const connect = requestConnections(cache);
+// Keep fixture state bounded even in a very long run. No production client
+// or task handle is reused between sessions. PostgreSQL is tested separately.
+let remote = tasks ? new InMemoryTaskStore() : undefined;
+const records = new Map();
+const journal = {
+  async reserve(target) {
+    assert(records.size < 2);
+    const id = randomUUID();
+    records.set(id, { ...target, id });
+    return id;
+  },
+  async commit(owner, id, upstreamId, state) {
+    const row = records.get(id);
+    assert.equal(row.owner, owner);
+    Object.assign(row, state, { remote: upstreamId });
+  },
+  async discard(_, id) { records.delete(id); },
+  async acquire(owner, id) {
+    const row = records.get(id);
+    assert.equal(row.owner, owner);
+    return row;
+  },
+  async release(row, state) {
+    if (state && ["completed", "cancelled"].includes(state.status)) records.delete(row.id);
+  },
+};
 const handler = createMcpHandler(({ requestInfo }) => {
   const owner = requestInfo.headers.get("authorization").slice(7);
+  const extension = tasks ? new TasksExtension(remote) : undefined;
   const server = new McpServer({ name: "fixture", version: "1" }, {
+    ...(tasks && { extensions: [extension] }),
     capabilities: { tools: {} }, cacheHints: { "tools/list": { ttlMs: 10_000 } },
   });
   server.server.setRequestHandler("tools/list", () => {
@@ -55,7 +89,12 @@ const handler = createMcpHandler(({ requestInfo }) => {
       description: "Synthetic data for cache churn. ".repeat(20),
     })) };
   });
-  server.server.setRequestHandler("tools/call", async (_, { mcpReq }) => {
+  server.server.setRequestHandler("tools/call", async (_, ctx) => {
+    const { mcpReq } = ctx;
+    if (tasks) {
+      calls++;
+      return extension.create(ctx);
+    }
     if (interactive && !mcpReq.requestState()) {
       return { resultType: "input_required", requestState: "opaque-" + owner, inputRequests: {
         check: { method: "elicitation/create", params: { mode: "form", message: "Continue " + owner + "?",
@@ -92,18 +131,24 @@ const builder = new RequestToolRegistryBuilder(new ToolRegistry([]), undefined, 
   freed.register(connection, 0);
   return connection;
 }, undefined, [source], { exchange: async owner => owner });
+const config = { upstreams: [source], toolPolicy: { default: "deny", allow: ["fixture.*"], deny: [] } };
 registerMcpRoutes(gateway, {
+  ...(tasks && { tasks: new TaskRelay(config, builder, {
+    grant: async () => ({ version: "1", signature: "fixture", tasks: true, form: false, domains: [] }),
+  }, journal, { log() {} }) }),
   ...(interactive && { elicitation: relay }),
   subscriptions, requestToolRegistryBuilder: builder, oauthConfig: loadMcpOAuthConfig({}),
   oauthVerifier: { verify: async userId => ({ userId, systemRole: "USER", scopes: ["tool:*"], toolPatterns: ["fixture.*"] }) },
-  config: { upstreams: [source], toolPolicy: { default: "deny", allow: ["fixture.*"], deny: [] } },
+  config,
 });
 const url = await listen(gateway);
 
 async function cycle(i) {
   const owner = "owner-" + (i % 257);
+  const extension = tasks ? new TasksClientExtension() : undefined;
   const client = new Client({ name: "fixture", version: "1" }, {
-    versionNegotiation: { mode: !interactive && i % 2 ? "legacy" : "auto" },
+    versionNegotiation: { mode: !interactive && !tasks && i % 2 ? "legacy" : "auto" },
+    ...(tasks && { extensions: [extension] }),
     ...(interactive && { capabilities: { elicitation: { form: {} } } }),
   });
   if (interactive) client.setRequestHandler("elicitation/create", async ({ params }) => {
@@ -123,6 +168,22 @@ async function cycle(i) {
     const { tools } = await client.listTools();
     assert.equal(tools.length, 12);
     assert(tools.every(t => t.title.startsWith(owner + "/")));
+    if (tasks) {
+      const outcome = await extension.callTool({ name: "fixture.item_0", arguments: { query: "hello" } });
+      assert.equal(outcome.kind, "task");
+      const id = outcome.task.taskId;
+      assert.equal((await extension.get(id)).status, "working");
+      if (i % 2) {
+        await extension.cancel(id);
+        assert.equal((await extension.get(id)).status, "cancelled");
+      } else {
+        await remote.handle(records.get(id).remote).complete({ content: [{ type: "text", text: "ok" }] });
+        const done = await extension.get(id);
+        assert.equal(done.status, "completed");
+        assert.equal(done.result.content[0].text, "ok");
+      }
+      return;
+    }
     const result = await client.callTool({ name: "fixture.item_0", arguments: { query: "hello" } }, {
       onprogress: event => {
         // The SDK announces each input round before dispatching the form.
@@ -146,7 +207,7 @@ async function measure(done) {
   const { heapUsed, rss, external } = process.memoryUsage();
   console.log(JSON.stringify({
     done, created, collected, calls, progress, probes, lists, listens, asked, answered, inputProgress, pending: tickets.size, active: subscriptions.size,
-    cache: cache.stats, heapUsed, rss, external, forcedGC: !!global.gc,
+    ...(tasks && { pendingTasks: records.size }), cache: cache.stats, heapUsed, rss, external, forcedGC: !!global.gc,
   }));
   assert(cache.stats.bytes <= 2 * 1024 * 1024 && cache.stats.entries <= 128);
 }
@@ -154,6 +215,11 @@ try {
   const interval = Math.max(100, Math.ceil(total / 10));
   for (let i = 0; i < total; i += 2) {
     await Promise.all(i + 1 < total ? [cycle(i), cycle(i + 1)] : [cycle(i)]);
+    if (tasks) {
+      assert.equal(records.size, 0);
+      remote.close();
+      remote = new InMemoryTaskStore();
+    }
     if ((i + 2) % interval === 0) await measure(i + 2);
   }
   await delay(500);
@@ -163,11 +229,12 @@ try {
   assert.equal(answered, asked);
   assert.equal(inputProgress, asked);
   assert.equal(tickets.size, 0);
-  assert.equal(progress, total);
+  assert.equal(progress, tasks ? 0 : total);
   assert.equal(subscriptions.size, 0);
   assert(lists < created && probes < created);
   if (global.gc) assert(created - collected <= 4, "Unexpected retention of request connections");
 } finally {
+  remote?.close();
   await gateway.close();
   await handler.close();
   await upstream.close();

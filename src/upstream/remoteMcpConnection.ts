@@ -1,13 +1,14 @@
 import { CLIENT_CAPABILITIES_META_KEY, Client, StreamableHTTPClientTransport, type CallToolResult, type Tool,
   type InputRequiredResult } from "@modelcontextprotocol/client";
+import { TASKS_EXTENSION_ID, TasksClientExtension } from "@modelcontextprotocol/client/ext/tasks";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/client/validators/ajv";
 import { resolveUpstreamHeaders, type UpstreamConfig } from "../config/upstreamConfig.js";
-import type { CatalogSource, Exchange, ListOptions, UpstreamConnection } from "../domain/upstreamConnection.js";
+import type { CatalogSource, Exchange, ListOptions, TaskSource, UpstreamConnection } from "../domain/upstreamConnection.js";
 import { AttachmentTransport, upstreamFetch, withInputResponseLimit } from "./streamingFetch.js";
 import { boundResponse, catalogPages } from "./catalogLimits.js";
 import type { DiscoverySession } from "./discoveryCache.js";
 
-import { InputRejected, type Interactive } from "../domain/elicitation.js";
+import { InputRejected, type ClientModes, type Interactive } from "../domain/elicitation.js";
 
 // Intercept only the SDK's typed non-complete result seam. The public high-level
 // calls still validate final output and mirror MCP headers. No automatic replay,
@@ -36,6 +37,23 @@ export class RemoteMcpConnection implements UpstreamConnection, CatalogSource {
   private readonly client: Client;
   private readonly transport: StreamableHTTPClientTransport;
   private readonly timeoutMs: number;
+  private readonly taskTransport: () => StreamableHTTPClientTransport;
+  private readonly controls: TaskSource = {
+    get: async (id, ctx) => {
+      const read = () => this.withTasks(ctx.signal, ctx.modes, ext => ext.get(id, this.options(ctx)));
+      try {
+        return await read();
+      } catch (error) {
+        // A pooled HTTP socket may close as the request is written. Retry only
+        // a read, on a new SDK client, within the original request deadline.
+        const code = error instanceof Error ? (error.cause as NodeJS.ErrnoException | undefined)?.code : undefined;
+        if (ctx.signal.aborted || (code !== "UND_ERR_SOCKET" && code !== "ECONNRESET")) throw error;
+        return read();
+      }
+    },
+    update: (id, answers, ctx) => this.withTasks(ctx.signal, ctx.modes, ext => ext.update(id, answers, this.options(ctx))),
+    cancel: (id, ctx) => this.withTasks(ctx.signal, ctx.modes, ext => ext.cancel(id, this.options(ctx))),
+  };
   private closing?: Promise<void>;
 
   private constructor(
@@ -58,6 +76,7 @@ export class RemoteMcpConnection implements UpstreamConnection, CatalogSource {
     const headers = { ...resolveUpstreamHeaders(config), ...customHeaders };
     const endpoint = new URL(config.endpoint);
     const requestInit: RequestInit = { headers, redirect: "error" };
+    this.taskTransport = () => new StreamableHTTPClientTransport(endpoint, { requestInit, fetch: upstreamFetch });
     this.transport = config.payloadContract === "agent-tools-cli-v1"
       ? new AttachmentTransport(endpoint, requestInit)
       : new StreamableHTTPClientTransport(endpoint, {
@@ -142,7 +161,49 @@ export class RemoteMcpConnection implements UpstreamConnection, CatalogSource {
     });
   }
 
+  get tasks(): TaskSource | undefined {
+    const extensions = this.client.getServerCapabilities()?.extensions;
+    return this.client.getProtocolEra() === "modern" && extensions && Object.hasOwn(extensions, TASKS_EXTENSION_ID)
+      ? this.controls : undefined;
+  }
+
+  // The SDK holds a validator per outstanding task. Share only the negotiated
+  // discovery result, never a validator map, caller capabilities or a live wait.
+  private async withTasks<T>(signal: AbortSignal | undefined, modes: ClientModes | undefined,
+    operation: (extension: TasksClientExtension) => Promise<T>): Promise<T> {
+    signal?.throwIfAborted();
+    const discover = this.client.getDiscoverResult();
+    if (!this.tasks || !discover) throw new Error("Tasks unavailable");
+    const extension = new TasksClientExtension();
+    const client = new RelayClient({ name: "tools-gateway", version: "0.1.0" }, {
+      versionNegotiation: { mode: "auto" }, inputRequired: { autoFulfill: false }, extensions: [extension],
+      ...(modes && (modes.form || modes.url) && { capabilities: { elicitation: {
+        ...(modes.form && { form: {} }), ...(modes.url && { url: {} }),
+      } } }),
+    });
+    try {
+      await client.connect(this.taskTransport(), {
+        prior: { kind: "modern", discover }, timeout: this.timeoutMs, ...(signal && { signal }),
+      });
+      signal?.throwIfAborted();
+      return await withInputResponseLimit(() => operation(extension));
+    } finally {
+      await client.close().catch(() => {});
+    }
+  }
+
   callTool(name: string, args: Record<string, unknown>, exchange: Exchange = {}): Promise<Interactive<CallToolResult>> {
+    const accept = exchange.onTask;
+    if (accept && this.tasks) {
+      return this.interact(exchange, async extra => {
+        // An explicit _meta capability object would replace the SDK's extensions.
+        const { _meta: _capabilities, ...continuation } = extra;
+        const outcome = await this.withTasks(exchange.signal, exchange.input?.modes, ext => ext.callTool({
+          name, arguments: args, ...continuation,
+        }, this.options(exchange)));
+        return outcome.kind === "task" ? accept(outcome.task) : outcome.result;
+      });
+    }
     return this.interact(exchange, extra => this.client.callTool({ name, arguments: args, ...extra }, this.options(exchange)));
   }
 

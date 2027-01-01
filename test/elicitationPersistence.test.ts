@@ -27,7 +27,7 @@ describe.skipIf(!database)("Elicitation policy in PostgreSQL", () => {
     const pool = new Pool({ connectionString: database, options: "-c search_path=" + schema });
     try {
       await admin.query("CREATE SCHEMA " + schema);
-      for (const version of [1, 2, 8, 9, 18]) await pool.query(migrations.find(m => m.version === version)!.sql);
+      for (const version of [1, 2, 8, 9, 18, 19]) await pool.query(migrations.find(m => m.version === version)!.sql);
       await pool.query(`INSERT INTO users(id,email,name,tenant_id,system_role) VALUES
         ('admin','a@example.org','A','tenant','ADMIN'),('user','b@example.org','B','tenant','USER'),
         ('outsider','x@example.org','X','other','ADMIN')`);
@@ -40,7 +40,9 @@ describe.skipIf(!database)("Elicitation policy in PostgreSQL", () => {
       await expect(settings.list("outsider")).rejects.toMatchObject({ status: 403 });
       const [knowledge, docs] = await settings.list("admin");
       expect(knowledge).toMatchObject({ id: "knowledge", organization: true, form: true, domains: [] });
-      expect(docs).toMatchObject({ id: "docs", form: false });
+      expect(knowledge?.tasks).toBe(true);
+      expect(docs).toMatchObject({ id: "docs", form: false, tasks: false });
+      await expect(settings.setTasks("user", "docs", docs!.version, true)).rejects.toMatchObject({ status: 404 });
       expect(await settings.list("user")).toHaveLength(1);
       const [personal] = await settings.list("user");
       expect(personal).toMatchObject({ personal: true, form: false });
@@ -55,7 +57,11 @@ describe.skipIf(!database)("Elicitation policy in PostgreSQL", () => {
       await expect(settings.save("admin", "docs", docs!.version, disabled)).rejects.toMatchObject({ status: 409 });
       const next = await settings.save("admin", "knowledge", knowledge!.version, disabled);
       expect(next.form).toBe(false);
-      expect((await settings.grant("user", "knowledge", "knowledge")).form).toBe(false);
+      expect(await settings.grant("user", "knowledge", "knowledge")).toMatchObject({ form: false, tasks: true });
+      const noTasks = await settings.setTasks("admin", "knowledge", next.version, false);
+      expect(noTasks).toMatchObject({ form: false, tasks: false });
+      await expect(settings.setTasks("admin", "knowledge", next.version, true)).rejects.toMatchObject({ status: 409 });
+      expect(await settings.save("admin", "knowledge", noTasks.version, allowed)).toMatchObject({ form: true, tasks: false });
       await pool.query("UPDATE user_mcp_upstreams SET endpoint_url='https://new.example.org/mcp' WHERE id='tg_ups_one'");
       expect((await settings.list("user"))[0]).toMatchObject({ changed: true, ...disabled });
       await expect(settings.save("user", mine.id, mine.version, allowed)).rejects.toMatchObject({ status: 409 });

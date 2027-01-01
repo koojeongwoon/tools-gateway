@@ -4,13 +4,18 @@ import { requireInput, type ClientInput, type Interactive, type InputTarget } fr
 import type { Exchange } from "../domain/upstreamConnection.js";
 import type { Elicit } from "../application/elicitation.js";
 
-export function clientInput({ mcpReq }: ServerContext): ClientInput {
-  // v2.0.0 emits RequestMetaEnvelope as {} in its bundled declarations.
+export function clientModes({ mcpReq }: ServerContext) {
+  // Read only the current request's advertised capabilities, including after a reconnect.
   const envelope = mcpReq.envelope as { [CLIENT_CAPABILITIES_META_KEY]?: ClientCapabilities } | undefined;
   const capability = envelope?.[CLIENT_CAPABILITIES_META_KEY]?.elicitation;
   const { supportsFormMode: form, supportsUrlMode: url } = getSupportedElicitationModes(capability);
+  return { form, url };
+}
+
+export function clientInput(ctx: ServerContext): ClientInput {
+  const { mcpReq } = ctx;
   requireInput(!mcpReq.droppedInputResponseKeys?.length);
-  return { modes: { form, url }, state: mcpReq.requestState<string>(), answers: mcpReq.inputResponses };
+  return { modes: clientModes(ctx), state: mcpReq.requestState<string>(), answers: mcpReq.inputResponses };
 }
 
 export async function interactive<T>(
