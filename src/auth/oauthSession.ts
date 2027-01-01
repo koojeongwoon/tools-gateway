@@ -4,6 +4,8 @@ import {
 } from "node:crypto";
 import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
 import type { RedisClientType } from "redis";
+import { webSessionKey, webSessionKeys } from "./webSessionKeys.js";
+import { boundResponse } from "../upstream/catalogLimits.js";
 
 export interface OAuthConfig {
   authServerUrl: string;
@@ -22,20 +24,7 @@ export interface OAuthConfig {
   serviceAccessEnforcementEnabled: boolean;
 }
 
-interface SessionRecord {
-  subject: string;
-  tenantId: string;
-  email: string;
-  name?: string;
-  userVersion: number;
-  serviceAccessVersion?: number;
-  /**
-   * IAM delegated token for server-side calls made on behalf of this session.
-   * It is retained only in the opaque Redis session and is never returned by
-   * the Gateway HTTP API.
-   */
-  iamAccessToken: string;
-  iamAccessTokenExpiresAt: number;
+interface SessionRecord extends GatewaySession {
   expiresAt: number;
 }
 
@@ -46,8 +35,6 @@ export interface GatewaySession {
   name?: string;
   userVersion: number;
   serviceAccessVersion?: number;
-  /** Server-internal delegated IAM credential; never serialize this to clients. */
-  iamAccessToken?: string;
 }
 
 export function loadOAuthConfig(environment: NodeJS.ProcessEnv = process.env): OAuthConfig | undefined {
@@ -65,6 +52,8 @@ export function loadOAuthConfig(environment: NodeJS.ProcessEnv = process.env): O
     throw new Error("AUTH_TOKEN_ISSUER must match the configured Tools Gateway tenant issuer");
   }
   const clientId = required("TOOLS_GATEWAY_CLIENT_ID");
+  const scope = environment.TOOLS_GATEWAY_OAUTH_SCOPE ?? "openid profile email";
+  if (scope.split(/\s+/).includes("mcp")) throw new Error("Use a separate MCP authorization, not the web login scope");
   const signout = new URL(`/portal/tenants/${encodeURIComponent(tenantId)}/signout`, authServerUrl);
   signout.searchParams.set("clientId", clientId);
   return {
@@ -78,7 +67,7 @@ export function loadOAuthConfig(environment: NodeJS.ProcessEnv = process.env): O
     clientSecret: required("TOOLS_GATEWAY_CLIENT_SECRET"),
     tenantId,
     redirectUri: environment.TOOLS_GATEWAY_REDIRECT_URI ?? "https://tools-gateway.lynply.com/api/v1/auth/sso-callback",
-    scope: environment.TOOLS_GATEWAY_OAUTH_SCOPE ?? "openid profile email",
+    scope,
     sessionTtlSeconds: Number(environment.GATEWAY_SESSION_TTL_SECONDS ?? 2_592_000),
     loginTtlSeconds: Number(environment.OAUTH_LOGIN_TTL_SECONDS ?? 300),
     serviceAccessEnforcementEnabled: environment.TOOLS_GATEWAY_SERVICE_ACCESS_ENFORCEMENT_ENABLED === "true",
@@ -123,7 +112,7 @@ export class OAuthSessionStore {
       client_id: this.config.clientId,
     });
     const response = await fetch(this.config.tokenEndpoint, {
-      method: "POST",
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(8000),
       headers: {
         authorization: `Basic ${Buffer.from(`${this.config.clientId}:${this.config.clientSecret}`).toString("base64")}`,
         "content-type": "application/x-www-form-urlencoded",
@@ -131,11 +120,14 @@ export class OAuthSessionStore {
       },
       body: tokenRequest,
     });
-    if (!response.ok) throw new Error("OAuth code exchange failed");
-    const payload = await response.json() as Record<string, unknown>;
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error("OAuth code exchange failed");
+    }
+    const payload = await boundResponse(response, 32 * 1024).json() as Record<string, unknown>;
     const tokenSet = await this.validateTokens(payload);
     const sessionId = randomBytes(32).toString("base64url");
-    const sessionKey = this.sessionKey(sessionId);
+    const sessionKey = webSessionKey(sessionId);
     await this.redis.set(sessionKey, JSON.stringify(tokenSet), {
       EX: this.config.sessionTtlSeconds,
     });
@@ -145,10 +137,10 @@ export class OAuthSessionStore {
   }
 
   async resolve(sessionId: string): Promise<GatewaySession | undefined> {
-    const encrypted = await this.redis.get(this.sessionKey(sessionId));
-    if (!encrypted) return undefined;
+    const raw = await this.redis.get(webSessionKey(sessionId));
+    if (!raw) return undefined;
     try {
-      const session = JSON.parse(encrypted) as SessionRecord;
+      const session = JSON.parse(raw) as SessionRecord;
       if (
         session.expiresAt <= Math.floor(Date.now() / 1000)
         || !session.subject
@@ -157,26 +149,26 @@ export class OAuthSessionStore {
         || !Number.isSafeInteger(session.userVersion)
         || session.userVersion < 1
       ) {
-        await this.redis.del(this.sessionKey(sessionId));
+        await this.redis.del(webSessionKeys(webSessionKey(sessionId)));
         return undefined;
       }
       if (this.config.serviceAccessEnforcementEnabled) {
         if (!session.serviceAccessVersion || session.serviceAccessVersion < 1) {
-          await this.redis.del(this.sessionKey(sessionId));
+          await this.redis.del(webSessionKeys(webSessionKey(sessionId)));
           return undefined;
         }
       }
       return this.principal(session);
     } catch {
-      await this.redis.del(this.sessionKey(sessionId));
+      await this.redis.del(webSessionKeys(webSessionKey(sessionId)));
       return undefined;
     }
   }
 
   async revoke(sessionId: string): Promise<void> {
-    const sessionKey = this.sessionKey(sessionId);
+    const sessionKey = webSessionKey(sessionId);
     const raw = await this.redis.get(sessionKey);
-    await this.redis.del(sessionKey);
+    await this.redis.del(webSessionKeys(sessionKey));
     if (raw) {
       try {
         const session = JSON.parse(raw) as SessionRecord;
@@ -202,6 +194,7 @@ export class OAuthSessionStore {
     });
     const accessClaims: JWTPayload & {
       client_id?: string;
+      scope?: string;
       tenant_id?: string;
       email?: string;
       name?: string;
@@ -219,6 +212,8 @@ export class OAuthSessionStore {
     if (
       claims.client_id !== this.config.clientId
       || claims.tenant_id !== this.config.tenantId
+      || (typeof claims.scope === "string" && claims.scope.split(/\s+/).includes("mcp"))
+      || (idClaims && idClaims.sub !== accessClaims.sub)
       || !claims.sub
       || !claims.email
       || !claims.exp
@@ -243,8 +238,6 @@ export class OAuthSessionStore {
       ...(claims.name ? { name: claims.name } : {}),
       userVersion,
       ...(serviceAccessVersion !== undefined ? { serviceAccessVersion } : {}),
-      iamAccessToken: payload.access_token,
-      iamAccessTokenExpiresAt: claims.exp,
       expiresAt: Math.floor(Date.now() / 1000) + this.config.sessionTtlSeconds,
     };
   }
@@ -257,14 +250,10 @@ export class OAuthSessionStore {
       ...(session.name ? { name: session.name } : {}),
       userVersion: session.userVersion,
       ...(session.serviceAccessVersion !== undefined ? { serviceAccessVersion: session.serviceAccessVersion } : {}),
-      ...(session.iamAccessTokenExpiresAt > Math.floor(Date.now() / 1000)
-        ? { iamAccessToken: session.iamAccessToken }
-        : {}),
     };
   }
 
   private loginKey(value: string): string { return `tg:oauth:login:${this.hash(value)}`; }
-  private sessionKey(value: string): string { return `tg:web:session:${this.hash(value)}`; }
   private hash(value: string): string { return createHash("sha256").update(value).digest("hex"); }
 
 }

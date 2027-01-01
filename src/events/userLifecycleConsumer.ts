@@ -1,3 +1,4 @@
+import { webSessionKeys } from "../auth/webSessionKeys.js";
 import type { Pool } from "pg";
 import type { RedisClientType } from "redis";
 import type { KeyVerifier } from "../auth/keyVerifier.js";
@@ -144,7 +145,7 @@ export class UserLifecycleConsumer {
   private async invalidateSessions(subjectId: string): Promise<void> {
     const index = `tg:web:user:${subjectId}`;
     const keys = await this.redis.sMembers(index);
-    if (keys.length) await this.redis.del(keys);
+    if (keys.length) await this.redis.del(keys.flatMap(webSessionKeys));
     await this.redis.del(index);
   }
 }

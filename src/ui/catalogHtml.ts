@@ -1,3 +1,5 @@
+import { CONNECTION_HTML, CONNECTION_SCRIPT, CONNECTION_STYLE } from "./webMcpConnection.js";
+
 export const CATALOG_HTML = `<!DOCTYPE html>
 <html lang="ko">
 <head>
@@ -98,6 +100,7 @@ input[role=switch]:checked::before { transform:translateX(17px); background:#0e3
   .actions,#status { min-width:100% }
   #refresh { padding:8px }
 }
+${CONNECTION_STYLE}
 </style>
 </head>
 <body>
@@ -105,6 +108,7 @@ input[role=switch]:checked::before { transform:translateX(17px); background:#0e3
   <a class="back" href="/"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M14 8H2m5-5L2 8l5 5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>Tools Gateway</a>
   <h1>MCP 공개 설정</h1>
   <p>서버에서 찾은 리소스와 프롬프트를 MCP 클라이언트에 공개할 수 있습니다. 새 항목은 기본 비공개입니다.</p>
+  ${CONNECTION_HTML}
   <div id="landing" class="card empty" role="status">연결된 서버를 확인하고 있습니다…</div>
   <div id="layout" class="layout" hidden>
     <aside class="card">
@@ -140,6 +144,7 @@ input[role=switch]:checked::before { transform:translateX(17px); background:#0e3
 </main>
 <script>
 'use strict';
+${CONNECTION_SCRIPT}
 const el = id => document.getElementById(id);
 const node = (tag, text, cls) => {
   const child = document.createElement(tag);
@@ -159,6 +164,7 @@ const errors = {
   invalid_selection: '공개 이름이 겹치는 항목이 있습니다. 선택을 확인해 주세요.'
 };
 const servers = [];
+const connection = mcpConnection('/catalog', () => !servers.some(s => dirty(s) || s.saving));
 let current, filter = 'all';
 async function api(action, params) {
   const response = await fetch('/api/v1/catalog', {
@@ -173,7 +179,7 @@ async function api(action, params) {
 const dirty = server => server.items?.some(item => item.selected !== server.draft.has(item.key));
 function summary(server) {
   const busy = server.busy || !server.items;
-  const hasIssue = ['resource','prompt'].some(kind => ['limit','unavailable','login'].includes(server[kind]));
+  const hasIssue = ['resource','prompt'].some(kind => ['limit','unavailable','login','denied','busy'].includes(server[kind]));
   const text = (server.personal ? '개인' : '공용') + ' · ' +
     (server.failure ? '탐색 실패' : busy ? (server.busy ? '탐색 중…' : '탐색 대기') :
       dirty(server) ? '저장 전' : (hasIssue ? '확인 필요 · ' : '') + '공개 ' + server.count);
@@ -244,17 +250,12 @@ function draw() {
   const notes = [];
   if (s.origin === 'yaml') notes.push('현재 YAML 설정을 사용 중입니다. 저장하면 이 화면에서 선택한 항목으로 대체됩니다.');
   if (s.origin === 'changed') notes.push('서버 설정이 바뀌어 기존 공개를 중지했습니다. 항목을 다시 확인해 주세요.');
-  const states = { unsupported:'미지원', limit:'탐색 한도 초과', unavailable:'응답 확인 실패', login:'SSO 재로그인 필요' };
+  const states = { unsupported:'미지원', limit:'탐색 한도 초과', unavailable:'응답 확인 실패', login:'MCP 연결 필요', denied:'위임 권한 확인 필요', busy:'연결 처리 중' };
   for (const kind of ['resource','prompt']) {
     if (states[s[kind]]) notes.push(labels[kind] + ' · ' + states[s[kind]]);
   }
   el('notice').hidden = !notes.length;
   el('notice').textContent = notes.join('  /  ');
-  if (s.resource === 'login' || s.prompt === 'login') {
-    const link = node('a', ' 다시 로그인');
-    link.href = '/api/v1/auth/login';
-    el('notice').append(link);
-  }
   for (const btn of document.querySelectorAll('[data-filter]')) {
     const kind = btn.dataset.filter;
     const n = (s.items || []).filter(item => kind === 'all' || kind === item.kind).length;
@@ -284,6 +285,7 @@ async function inspect(s) {
   try {
     const data = await api('inspect', { id:s.id });
     Object.assign(s, data);
+    if (s.resource === 'login' || s.prompt === 'login') connection.required();
     s.draft = new Set(s.items.filter(i => i.selected).map(i => i.key));
   } catch (error) {
     s.failure = error.message;
@@ -325,6 +327,7 @@ window.addEventListener('beforeunload', e => {
 window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
 async function init() {
   const result = await api('servers');
+  connection.init(result.mcp);
   if (!result.servers.length) {
     el('landing').textContent = '관리할 수 있는 서버가 없습니다. 대시보드에서 개인 MCP 서버를 등록하세요. 공용 서버는 관리자만 설정할 수 있습니다.';
     return;

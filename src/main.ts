@@ -1,3 +1,6 @@
+import { WebMcpDelegation } from "./application/webMcpDelegation.js";
+import { WebMcpAuthorization, webMcpConfig } from "./auth/webMcpAuthorization.js";
+import { RedisWebGrants } from "./auth/redisWebGrants.js";
 import { registerJobRoutes } from "./daemonManagement/jobs/routes.js";
 import { JobSigner } from "./daemonManagement/jobs/signer.js";
 import { JobService } from "./daemonManagement/jobs/service.js";
@@ -113,6 +116,8 @@ await registry.refresh();
 const app = Fastify({
   logger: {
     level: process.env.LOG_LEVEL || "info",
+    // OAuth callback query strings contain short-lived credentials and state.
+    serializers: { req: request => ({ method: request.method, url: request.url.split("?", 1)[0] ?? "" }) },
     redact: ["req.headers.authorization", "req.headers.dpop", "req.headers.cookie", "res.headers.set-cookie"],
   },
 });
@@ -185,6 +190,7 @@ if (r2AuditArchiver) {
   r2AuditArchiver.start();
 }
 
+const oauthVerifier = new McpOAuthVerifier(databasePool, lifecycleConfig, undefined, reservedPrefixes);
 const oauthConfig = loadOAuthConfig();
 const managementConfig = loadManagementConfig();
 if (config.enterprisePolicy && (!oauthConfig || !oauthConfig.serviceAccessEnforcementEnabled)) {
@@ -210,7 +216,12 @@ if (oauthConfig) {
     () => registry.list().map((tool) => tool.publicName),
     config,
   );
+  const webClient = webMcpConfig(oauthConfig, lifecycleConfig);
   registerCatalogRoutes(app, {
+    ...(delegationClient && webClient && { delegation: new WebMcpDelegation(
+      new RedisWebGrants(redis, new EnvelopeCrypto("web-mcp-grant-v1:" + masterSecret)),
+      new WebMcpAuthorization(webClient, oauthVerifier),
+    ) }),
     tasks: new TaskManagement(config, tasks, inputSettings, probe,
       async id => (await apiKeys.permissions(id)) as { tools: string[]; customToolPatterns: string[] }),
     catalog, elicitation: inputSettings, tenant: oauthConfig.tenantId, origin: new URL(oauthConfig.redirectUri).origin,
@@ -268,7 +279,7 @@ const jevVirtualRouter = jevConfig.routerEnabled
 registerMcpRoutes(app, {
   config,
   oauthConfig: mcpOAuthConfig,
-  oauthVerifier: new McpOAuthVerifier(databasePool, mcpOAuthConfig, undefined, reservedPrefixes),
+  oauthVerifier,
   catalogReader: catalog,
   elicitation,
   tasks,
