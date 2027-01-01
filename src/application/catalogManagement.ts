@@ -23,10 +23,10 @@ export interface PublicationStore {
 
 export interface CatalogActor {
   userId: string;
-  token?: string | undefined;
+  mcpToken?(signal: AbortSignal): Promise<string | undefined>;
 }
 
-export type ScanStatus = "ok" | "unsupported" | "unavailable" | "limit" | "login";
+export type ScanStatus = "ok" | "unsupported" | "unavailable" | "limit" | "login" | "denied" | "busy";
 export interface Scan {
   resource: ScanStatus;
   prompt: ScanStatus;

@@ -36,6 +36,7 @@ export function registerManagementRoutes(
   });
 
   app.get("/api/v1/auth/sso-callback", async (request, reply) => {
+    reply.header("cache-control", "no-store").header("referrer-policy", "no-referrer");
     const query = request.query as { code?: string; state?: string; error?: string };
     if (query.error || !query.code || !query.state) {
       return reply.code(400).send({ error: "Invalid SSO callback" });
@@ -43,11 +44,13 @@ export function registerManagementRoutes(
     try {
       const { sessionId, principal } = await sessions.completeLogin(query.code, query.state);
       await apiKeys.ensureLocalUser(principal);
+      const previous = cookieValue(request, "tg_session");
+      if (previous && previous !== sessionId) await sessions.revoke(previous);
       reply.header("set-cookie", sessionCookie(sessionId));
       return reply.redirect("/");
-    } catch (error) {
-      request.log.error({ err: error, message: error instanceof Error ? error.message : String(error) }, "SSO callback failed");
-      return reply.code(401).send({ error: "SSO authentication failed", detail: error instanceof Error ? error.message : String(error) });
+    } catch {
+      request.log.warn("SSO callback failed");
+      return reply.code(401).send({ error: "SSO authentication failed" });
     }
   });
 

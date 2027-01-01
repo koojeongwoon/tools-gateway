@@ -1,3 +1,4 @@
+import { boundResponse } from "../upstream/catalogLimits.js";
 import type { UpstreamConfig } from "../config/upstreamConfig.js";
 
 type GatewayDelegation = Extract<UpstreamConfig["auth"], { mode: "gateway-delegation" }>;
@@ -43,8 +44,11 @@ export class IamDelegationClient {
         signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]) : AbortSignal.timeout(this.timeoutMs),
       },
     );
-    if (!response.ok) throw new IamDelegationError(response.status);
-    const payload = await response.json() as Record<string, unknown>;
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new IamDelegationError(response.status);
+    }
+    const payload = await boundResponse(response, 32 * 1024).json() as Record<string, unknown>;
     if (typeof payload.access_token !== "string" || !payload.access_token) {
       throw new IamDelegationError(502);
     }

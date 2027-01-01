@@ -1,3 +1,4 @@
+import type { GatewaySession } from "./oauthSession.js";
 import type { Pool } from "pg";
 import {
   createRemoteJWKSet,
@@ -59,55 +60,78 @@ export class McpOAuthVerifier {
     this.jwks = jwks;
   }
 
-  async verify(rawToken: string, managedUsers?: ReadonlySet<string>): Promise<AuthenticatedPrincipal | undefined> {
-    try {
-      const { payload } = await jwtVerify(rawToken, this.jwks, {
-        issuer: this.config.issuer,
-        audience: this.config.resource,
-        algorithms: ["RS256"],
-      });
-      if (
-        payload.cnf !== undefined || payload.tenant_id !== this.config.tenantId
-        || typeof payload.sub !== "string"
-        || payload.sub.length === 0
-        || typeof payload.email !== "string"
-        || payload.email.length === 0
-        || !hasScope(payload.scope, this.config.requiredScope)
-      ) {
+  // Share the resource and live service-access checks with the MCP endpoint.
+  // A browser grant must also match the exact login and dedicated public client.
+  private async identity(rawToken: string, binding?: { session: GatewaySession; clientId: string }) {
+    const { payload } = await jwtVerify(rawToken, this.jwks, {
+      issuer: this.config.issuer,
+      audience: this.config.resource,
+      algorithms: ["RS256"],
+    });
+    if (
+      payload.cnf !== undefined || payload.tenant_id !== this.config.tenantId
+      || typeof payload.sub !== "string"
+      || payload.sub.length === 0
+      || typeof payload.email !== "string"
+      || payload.email.length === 0
+      || !hasScope(payload.scope, this.config.requiredScope)
+    ) {
+      return undefined;
+    }
+    const userVersion = Number(payload.user_version ?? 1);
+    if (!Number.isSafeInteger(userVersion) || userVersion < 1) return undefined;
+
+    if (binding) {
+      const { session, clientId } = binding;
+      if (session.tenantId !== payload.tenant_id || session.subject !== payload.sub
+          || !payload.user_version || userVersion !== session.userVersion
+          || payload.client_id !== clientId || payload.scope !== this.config.requiredScope
+          || !payload.exp || !Number.isSafeInteger(payload.exp)
+          || (Array.isArray(payload.aud) && payload.aud.length !== 1)) return;
+    }
+
+    const serviceAccessClientId = this.config.serviceAccessClientId ?? "tools-gateway-service";
+    const serviceAccessVersion = Number(payload.service_access_version);
+    if (this.config.serviceAccessEnforcementEnabled) {
+      if (!Number.isSafeInteger(serviceAccessVersion) || serviceAccessVersion < 1) {
         return undefined;
       }
-      const userVersion = Number(payload.user_version ?? 1);
-      if (!Number.isSafeInteger(userVersion) || userVersion < 1) return undefined;
+      const healthCheck = await this.pool.query(
+        `SELECT 1 FROM iam_user_service_access_health
+          WHERE singleton AND last_seen_at > NOW() - INTERVAL '60 seconds'`,
+      );
+      if (!healthCheck.rowCount) return undefined;
 
-      const serviceAccessClientId = this.config.serviceAccessClientId ?? "tools-gateway-service";
-      const serviceAccessVersion = Number(payload.service_access_version);
-      if (this.config.serviceAccessEnforcementEnabled) {
-        if (!Number.isSafeInteger(serviceAccessVersion) || serviceAccessVersion < 1) {
-          return undefined;
-        }
-        const healthCheck = await this.pool.query(
-          `SELECT 1 FROM iam_user_service_access_health
-            WHERE singleton AND last_seen_at > NOW() - INTERVAL '60 seconds'`,
-        );
-        if (!healthCheck.rowCount) return undefined;
+      const accessState = await this.pool.query(
+        `SELECT 1 FROM iam_user_service_access_states
+          WHERE tenant_id = $1 AND subject_id = $2 AND client_id = $3
+            AND service_access_status = 'ACTIVE' AND access_version = $4`,
+        [this.config.tenantId, payload.sub, serviceAccessClientId, serviceAccessVersion],
+      );
+      if (!accessState.rowCount) return undefined;
+    }
 
-        const accessState = await this.pool.query(
-          `SELECT 1 FROM iam_user_service_access_states
-            WHERE tenant_id = $1 AND subject_id = $2 AND client_id = $3
-              AND service_access_status = 'ACTIVE' AND access_version = $4`,
-          [this.config.tenantId, payload.sub, serviceAccessClientId, serviceAccessVersion],
-        );
-        if (!accessState.rowCount) return undefined;
-      }
+    return { subject: payload.sub, tenantId: payload.tenant_id, email: payload.email,
+      name: payload.name, expires: payload.exp, userVersion, serviceAccessClientId, serviceAccessVersion };
+  }
 
+  async delegationExpiry(rawToken: string, session: GatewaySession, clientId: string) {
+    return (await this.identity(rawToken, { session, clientId }))?.expires;
+  }
+
+  async verify(rawToken: string, managedUsers?: ReadonlySet<string>): Promise<AuthenticatedPrincipal | undefined> {
+    try {
+      const identity = await this.identity(rawToken);
+      if (!identity) return;
+      const { userVersion, serviceAccessClientId, serviceAccessVersion, name } = identity;
       const userId = await new EnsureLocalUserService(this.pool, this.config.tenantId, {
         serviceAccessEnforcementEnabled: this.config.serviceAccessEnforcementEnabled,
         clientId: serviceAccessClientId,
       }).ensureLocalUser({
-        tenantId: payload.tenant_id,
-        subject: payload.sub,
-        email: payload.email,
-        ...(typeof payload.name === "string" && payload.name ? { name: payload.name } : {}),
+        tenantId: identity.tenantId,
+        subject: identity.subject,
+        email: identity.email,
+        ...(typeof name === "string" && name ? { name } : {}),
         userVersion,
         ...(this.config.serviceAccessEnforcementEnabled ? { serviceAccessVersion } : {}),
       });

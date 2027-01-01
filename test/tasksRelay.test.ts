@@ -8,6 +8,10 @@ import { describe, expect, it, vi } from "vitest";
 import { registerMcpRoutes } from "../src/api/mcpRoutes.js";
 import { loadMcpOAuthConfig } from "../src/auth/mcpOAuthVerifier.js";
 import { ElicitationRelay } from "../src/application/elicitation.js";
+import { TaskManagement } from "../src/application/taskManagement.js";
+import { RemoteCatalogProbe } from "../src/upstream/catalogProbe.js";
+import { IamDelegationError } from "../src/auth/iamDelegationClient.js";
+import { catalogServer } from "../src/domain/catalogPublication.js";
 import { TaskRelay } from "../src/application/taskRelay.js";
 import { RequestToolRegistryBuilder } from "../src/application/requestToolRegistryBuilder.js";
 import type { GatewayConfig, UpstreamConfig } from "../src/config/upstreamConfig.js";
@@ -88,8 +92,9 @@ async function fixture(support = true) {
     return { form: state.form, domains: [], tasks: state.enabled, signature: state.signature, version: state.version };
   } };
   const cache = new DiscoveryCache();
+  const exchange = vi.fn(async (_subject: string) => "new-delegation");
   const builder = new RequestToolRegistryBuilder(new ToolRegistry([]), undefined, requestConnections(cache), undefined,
-    [source], { exchange: async () => "new-delegation" });
+    [source], { exchange });
   const tasks = new TaskRelay(config, builder, settings, journal, { log });
   registerMcpRoutes(app, { config, tasks,
     auditLogger: { log } as unknown as AuditLogger, requestToolRegistryBuilder: builder,
@@ -118,7 +123,10 @@ async function fixture(support = true) {
     if (outcome.kind !== "task") throw new Error(JSON.stringify(outcome));
     return outcome.task.taskId;
   }
-  return { client, extension, journal, state, remote, request, log, start,
+  const management = new TaskManagement(config, tasks, { list: vi.fn(), setTasks: vi.fn(),
+    manageable: async () => catalogServer(source) }, new RemoteCatalogProbe({ getDecryptedAuthValue: vi.fn() },
+    { exchange }), async () => ({ tools: state.allowed ? ["kb.*"] : [], customToolPatterns: [] }));
+  return { client, extension, journal, state, remote, request, log, start, management, exchange,
     async close() {
       await client.close(); await app.close(); await handler.close(); await upstream.close();
       remote.close(); cache.clear();
@@ -127,6 +135,38 @@ async function fixture(support = true) {
 }
 
 describe("modern task delegation", () => {
+  it("discovers Tasks and controls only authorized jobs with the separate web MCP grant", async () => {
+    const f = await fixture();
+    try {
+      const signal = AbortSignal.timeout(5000);
+      const actor = { userId: "a", mcpToken: vi.fn(async () => "mcp-grant") };
+      const log = { warn: vi.fn(), error: vi.fn(), info: vi.fn() };
+      const legacy = { userId: "a", token: "old-web-token" };
+      expect(await f.management.inspect(legacy, "kb", signal)).toBe("login");
+      expect(f.exchange).not.toHaveBeenCalled();
+      f.exchange.mockRejectedValueOnce(new IamDelegationError(403));
+      expect(await f.management.inspect(actor, "kb", signal)).toBe("denied");
+      expect(await f.management.inspect(actor, "kb", signal)).toBe("ok");
+      expect(f.state.calls).toBe(0);
+      const id = await f.start();
+      f.exchange.mockClear();
+      actor.mcpToken.mockClear();
+      await expect(f.management.control(legacy, id, "cancel", signal, log)).rejects.toMatchObject({ reason: "mcp_required" });
+      await expect(f.management.control({ ...actor, userId: "b" }, id, "refresh", signal, log)).rejects.toMatchObject({ status: 404 });
+      f.state.allowed = false;
+      await expect(f.management.control(actor, id, "refresh", signal, log)).rejects.toMatchObject({ status: 404 });
+      expect(actor.mcpToken).not.toHaveBeenCalled();
+      expect(f.exchange).not.toHaveBeenCalled();
+      f.state.allowed = true;
+      for (const command of ["refresh", "cancel"] as const) {
+        expect(await f.management.control(actor, id, command, signal, log)).toEqual({ acknowledged: true });
+      }
+      expect(f.exchange.mock.calls.map(call => call[0])).toEqual(["mcp-grant", "mcp-grant"]);
+      expect(f.state.seen).toEqual(["tasks/get", "tasks/cancel"]);
+      expect(JSON.stringify(f.log.mock.calls)).not.toContain("mcp-grant");
+    } finally { await f.close(); }
+  });
+
   it("discovers both hops, issues distinct handles and sanitizes results without retaining content", async () => {
     const f = await fixture();
     try {

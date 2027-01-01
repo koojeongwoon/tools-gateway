@@ -1,3 +1,5 @@
+import { mcpCallback } from "../auth/webMcpAuthorization.js";
+import type { WebMcpDelegation } from "../application/webMcpDelegation.js";
 import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import type { CatalogManagement } from "../application/catalogManagement.js";
@@ -13,6 +15,8 @@ import { sessionCookie } from "./sessionCookie.js";
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const command = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("connectMcp"), destination: z.enum(["/tasks", "/catalog"]) }).strict(),
+  z.object({ action: z.literal("disconnectMcp") }).strict(),
   z.object({ action: z.literal("servers") }).strict(),
   z.object({ action: z.literal("taskSettings") }).strict(),
   z.object({ action: z.literal("probeTasks"), id }).strict(),
@@ -31,6 +35,7 @@ interface Options {
   origin: string;
   resolveSession(id: string): Promise<GatewaySession | undefined>;
   userId(session: GatewaySession): Promise<string>;
+  delegation?: Pick<WebMcpDelegation, "begin" | "complete" | "access" | "connected" | "disconnect">;
   elicitation?: Pick<ElicitationSettings, "list" | "save">;
   tasks?: Pick<TaskManagement, "settings" | "history" | "control" | "inspect">;
   catalog: Pick<CatalogManagement, "list" | "inspect" | "save">;
@@ -43,8 +48,29 @@ export function registerCatalogRoutes(app: FastifyInstance, options: Options) {
     const id = sessionCookie(cookie);
     const session = id ? await options.resolveSession(id) : undefined;
     if (!session || session.tenantId !== options.tenant) return;
-    return { userId: await options.userId(session), token: session.iamAccessToken };
+    const login = { id, session };
+    const actor = { userId: await options.userId(session),
+      mcpToken: async (signal: AbortSignal) => options.delegation?.access(login, signal) };
+    return { actor, login };
   };
+  const callback = z.object({
+    state: z.string().regex(/^[a-zA-Z0-9_-]{43}$/),
+    code: z.string().min(1).max(2048).optional(), error: z.string().max(256).optional(),
+  });
+  if (options.delegation) {
+    const delegation = options.delegation;
+    app.get(mcpCallback, async (request, reply) => {
+      reply.header("cache-control", "no-store").header("referrer-policy", "no-referrer");
+      const query = callback.safeParse(request.query);
+      if (!query.success) return reply.redirect("/tasks?mcp=expired");
+      try {
+        const current = await authenticate(request.headers.cookie);
+        if (!current) return reply.redirect("/api/v1/auth/login");
+        const { code, state, error } = query.data;
+        return reply.redirect(await delegation.complete(current.login, state, error === undefined ? code : undefined));
+      } catch { return reply.redirect("/tasks?mcp=failed"); }
+    });
+  }
   const page = (url: string, html: string) => app.get(url, async (request, reply) => {
     reply.header("cache-control", "no-store");
     try {
@@ -69,8 +95,11 @@ export function registerCatalogRoutes(app: FastifyInstance, options: Options) {
     reply.raw.once("close", disconnect);
     const signal = AbortSignal.any([controller.signal, shutdown.signal]);
     try {
-      const actor = await authenticate(request.headers.cookie);
-      if (!actor) return reply.code(401).send({ error: "unauthorized" });
+      const current = await authenticate(request.headers.cookie);
+      if (!current) return reply.code(401).send({ error: "unauthorized" });
+      const { actor, login } = current;
+      const mcp = async () => !options.delegation ? "disabled"
+        : await options.delegation.connected(login) ? "connected" : "disconnected";
       signal.throwIfAborted();
       const action = input.data;
       const management = () => {
@@ -78,8 +107,15 @@ export function registerCatalogRoutes(app: FastifyInstance, options: Options) {
         return options.tasks;
       };
       switch (action.action) {
+        case "connectMcp":
+          if (!options.delegation) throw new CatalogError(404, "unavailable");
+          return await options.delegation.begin(login, action.destination);
+        case "disconnectMcp":
+          if (!options.delegation) throw new CatalogError(404, "unavailable");
+          await options.delegation.disconnect(login);
+          return { disconnected: true };
         case "taskSettings":
-          return { servers: (await management().settings.list(actor.userId))
+          return { mcp: await mcp(), servers: (await management().settings.list(actor.userId))
             .map(({ id, prefix, personal, tasks, version, changed }) => ({ id, prefix, personal, tasks, version, changed })) };
         case "probeTasks": return { support: await management().inspect(actor, action.id, signal) };
         case "saveTasks": {
@@ -95,7 +131,7 @@ export function registerCatalogRoutes(app: FastifyInstance, options: Options) {
           if (!options.elicitation) throw new CatalogError(404, "unavailable");
           return await options.elicitation.save(actor.userId, action.id, action.version,
             { form: action.form, domains: action.domains });
-        case "servers": return { servers: await options.catalog.list(actor) };
+        case "servers": return { mcp: await mcp(), servers: await options.catalog.list(actor) };
         case "inspect": return await options.catalog.inspect(actor, action.id, signal);
         case "publish": return await options.catalog.save(actor, action.id, action.version, action.keys, signal);
       }

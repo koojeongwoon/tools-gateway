@@ -60,7 +60,7 @@ export class TaskManagement {
   async control(actor: CatalogActor, id: string, action: "cancel" | "refresh", signal: AbortSignal, log: RequestLogger) {
     const { principal, access } = await this.authorization(actor.userId);
     const scope: TaskActor = {
-      principal, signal, token: actor.token, log, modes: { form: true, url: true },
+      principal, signal, token: undefined, webDelegation: actor.mcpToken ?? (async () => undefined), log, modes: { form: true, url: true },
       verify: async () => (await this.authorization(actor.userId)).principal,
       context: { userId: actor.userId, ...(access?.organization && {
         enterprise: { organization: access.organization, revision: access.revision },
