@@ -5,7 +5,9 @@ import type { AuthorityReader } from "../daemonManagement/jobs/service.js";
 import type { GatewayAccessStore } from "../database/gatewayAccessStore.js";
 import { AccessError, clientScope } from "../domain/clientPolicy.js";
 import { enterpriseAccess } from "../domain/enterpriseAccess.js";
+import { loginUrl, pathMenu } from "../domain/consoleRoutes.js";
 import { can, type AccessContext, type Menu, type Role, type Verb } from "../domain/gatewayPermissions.js";
+import { CONSOLE_HTML } from "../ui/consoleHtml.js";
 import { sessionCookie } from "./sessionCookie.js";
 
 type Requirement = readonly [Menu, Verb];
@@ -19,10 +21,6 @@ const routes: Record<string, Requirement> = {
   "POST /api/v1/upstreams": ["servers", "C"],
   "PUT /api/v1/upstreams/:id": ["servers", "U"],
   "DELETE /api/v1/upstreams/:id": ["servers", "D"],
-  "GET /catalog": ["catalog", "R"],
-  "GET /tasks": ["tasks", "R"],
-  "GET /enterprise": ["enterprise", "R"],
-  "GET /elicitation": ["elicitation", "R"],
   "POST /api/v1/enterprise/overview": ["enterprise", "R"],
   "GET /api/v1/daemon-management/devices": ["devices", "R"],
   "GET /api/v1/daemon-management/jobs": ["jobs", "R"],
@@ -133,7 +131,8 @@ export function registerManagementAccess(app: FastifyInstance, options: AccessOp
     if (method === "OPTIONS") return;
     const route = method + " " + path;
     const catalog = route === "POST /api/v1/catalog";
-    let requirement = routes[route];
+    const page = method === "GET" ? pathMenu(path) : undefined;
+    let requirement: Requirement | undefined = page ? [page, "R"] : routes[route];
     if (
       !requirement &&
       (!path.startsWith("/api/v1/") ||
@@ -160,7 +159,8 @@ export function registerManagementAccess(app: FastifyInstance, options: AccessOp
         if (body?.action === "disconnectMcp") return; // always allow revoking one's own session
         if (body?.action === "connectMcp") {
           requirement = [
-            body.destination === "/" ? "tools" : body.destination === "/tasks" ? "tasks" : "catalog",
+            body.destination === "/" || body.destination === "/tools"
+              ? "tools" : body.destination === "/tasks" ? "tasks" : "catalog",
             "R",
           ];
         } else if (typeof body?.action === "string" && Object.hasOwn(actions, body.action)) {
@@ -170,7 +170,12 @@ export function registerManagementAccess(app: FastifyInstance, options: AccessOp
       if (!requirement || !can(grants, ...requirement)) throw new AccessError(403, "menu_denied");
     } catch (error) {
       if (error instanceof AccessError) {
-        if (error.status === 401 && !path.startsWith("/api/")) return reply.redirect("/api/v1/auth/login");
+        if (error.status === 401 && page) return reply.redirect(loginUrl(request.url));
+        if (error.status === 403 && page && request.headers.accept?.includes("text/html")) {
+          // The shell contains no user data. Let the user navigate to an allowed
+          // page without rendering the denied view or requesting its data.
+          return reply.code(403).type("text/html; charset=utf-8").send(CONSOLE_HTML);
+        }
         return reply.code(error.status).send({ error: error.reason });
       }
       return reply.code(503).send({ error: "access_unavailable" });

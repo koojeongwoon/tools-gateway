@@ -4,6 +4,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import Fastify from "fastify";
 import { createClient } from "redis";
 import { registerCatalogRoutes } from "../src/api/catalogRoutes.js";
+import { registerManagementRoutes } from "../src/api/managementRoutes.js";
 import { loadOAuthConfig, OAuthSessionStore } from "../src/auth/oauthSession.js";
 import { loadMcpOAuthConfig, McpOAuthVerifier } from "../src/auth/mcpOAuthVerifier.js";
 import { RedisWebGrants } from "../src/auth/redisWebGrants.js";
@@ -64,6 +65,52 @@ function fixture(store = memory()) {
 }
 
 describe("management MCP authorization", () => {
+  it("returns each SSO tab to its own allowed console path without changing the OAuth callback", async () => {
+    const jwt = await sign({ aud: web.clientId, client_id: web.clientId, scope: "openid profile email", service_access_version: 3 });
+    const jwk = await exportJWK(keys.publicKey);
+    const challenges = new Map<string, string>();
+    vi.stubGlobal("fetch", async (endpoint: string | URL, init: RequestInit) => {
+      if (String(endpoint) === web.jwksUri) return Response.json({ keys: [jwk] });
+      const body = init.body as URLSearchParams;
+      expect(body.get("redirect_uri")).toBe(web.redirectUri);
+      expect(createHash("sha256").update(body.get("code_verifier")!).digest("base64url"))
+        .toBe(challenges.get(body.get("code")!));
+      return Response.json({ access_token: jwt });
+    });
+    const entries = new Map<string, string>();
+    const redis = {
+      set: async (key: string, value: string) => entries.set(key, value),
+      getDel: async (key: string) => {
+        const value = entries.get(key);
+        entries.delete(key);
+        return value;
+      },
+      sAdd: vi.fn(), expire: vi.fn(),
+    };
+    const app = Fastify();
+    registerManagementRoutes(app, new OAuthSessionStore(redis as never, web),
+      { ensureLocalUser: vi.fn() } as never, {} as never, () => []);
+    const begin = async (target: string) => {
+      const start = await app.inject("/api/v1/auth/login?next=" + encodeURIComponent(target));
+      const auth = new URL(start.headers.location as string);
+      expect(auth.searchParams.get("redirect_uri")).toBe(web.redirectUri);
+      expect(auth.searchParams.has("next")).toBe(false);
+      const code = randomUUID();
+      challenges.set(code, auth.searchParams.get("code_challenge")!);
+      return "/api/v1/auth/sso-callback?code=" + code + "&state=" + auth.searchParams.get("state");
+    };
+    try {
+      const first = await begin("/catalog?server=context7&extra=omit");
+      const second = await begin("/roles?role=developer");
+      expect((await app.inject(second)).headers.location).toBe("/roles?role=developer");
+      expect((await app.inject(first)).headers.location).toBe("/catalog?server=context7");
+      expect((await app.inject(first)).statusCode).toBe(401);
+      expect((await app.inject(await begin("//foreign.example/servers"))).headers.location).toBe("/");
+    } finally {
+      await app.close();
+    }
+  });
+
   it("does not persist or return SSO access or refresh tokens, even after a real JWT verification", async () => {
     const access = await sign({ aud: web.clientId, client_id: web.clientId, scope: "openid profile email", service_access_version: 3 });
     const jwk = await exportJWK(keys.publicKey);
@@ -88,6 +135,18 @@ describe("management MCP authorization", () => {
     expect(() => webMcpConfig({ ...web, redirectUri: "https://foreign.example/a" }, mcp, env)).toThrow();
     expect(() => webMcpConfig(web, { ...mcp, requiredScope: "openid" }, env)).toThrow();
     expect(config).not.toHaveProperty("clientSecret");
+  });
+
+  it("keeps the selected profile and server on MCP return, including consent cancellation", async () => {
+    const f = fixture();
+    const client = randomUUID();
+    const start = await f.flow.begin(login, "/tools", { client, server: "knowledge" });
+    const state = new URL(start.authorizationUrl).searchParams.get("state")!;
+    expect(start.authorizationUrl).not.toContain(client);
+    expect(await f.flow.complete(login, state, "code")).toBe("/tools?client=" + client + "&server=knowledge");
+    const catalog = await f.flow.begin(login, "/catalog", { server: "context7" });
+    expect(await f.flow.complete(login, new URL(catalog.authorizationUrl).searchParams.get("state")!))
+      .toBe("/catalog?server=context7&mcp=cancelled");
   });
 
   it("exchanges PKCE once, checks the distinct MCP access version and rechecks it at use time", async () => {
@@ -237,6 +296,7 @@ describe("browser authorization boundary", () => {
       expect((await post(begin, { "x-requested-with": "" })).statusCode).toBe(403);
       expect((await post(begin, { cookie: "" })).statusCode).toBe(401);
       expect((await post({ ...begin, destination: "//external.example" })).statusCode).toBe(400);
+      expect((await post({ ...begin, selection: { server: "//external.example" } })).statusCode).toBe(400);
       const response = await post(begin);
       const state = new URL(response.json().authorizationUrl).searchParams.get("state")!;
       expect(response.body).not.toMatch(/web-secret|legacy-secret|code_verifier/);

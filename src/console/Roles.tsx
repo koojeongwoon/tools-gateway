@@ -4,6 +4,7 @@ import { Table, TableHeader, TableRow, TableBody, TableCell, TableHeaderCell } f
 import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
 import { AlertDialog } from "@astryxdesign/core/AlertDialog";
 import { Text } from "@astryxdesign/core/Text";
+import { Button } from "@astryxdesign/core/Button";
 import { Icon } from "@astryxdesign/core/Icon";
 import { List, ListItem } from "@astryxdesign/core/List";
 import { useMediaQuery } from "@astryxdesign/core/hooks";
@@ -146,7 +147,14 @@ function RoleEditor({
               change={(v) => (changes.length ? request(v as Role) : setTarget(v as Role))}
             />
           </HStack>
-          <Detail>메뉴 {menuCount}개 표시</Detail>
+          <Detail>메뉴 {menuCount}개 허용</Detail>
+          {changes.length > 0 && (
+            <Button
+              variant="primary"
+              label={"변경 " + changes.length + "건 검토"}
+              onClick={() => showReview(true)}
+            />
+          )}
         </HStack>
       }
       footer={

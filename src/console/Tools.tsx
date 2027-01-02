@@ -79,25 +79,28 @@ function ToolTitle({ tool }: { tool: ToolChoice }) {
 const key = (id: string, name: string) => id + ":" + name;
 export function Tools(props: PageProps) {
   const state = useData<ToolView>("access/tools", false, inventoryRequest);
+  const { client, server } = props.selection;
+  if (state.data && client && !state.data.clients.some((c) => c.id === client))
+    return (
+      <PageFrame title="도구 실행 권한">
+        <EmptyState
+          title="선택한 클라이언트를 찾을 수 없습니다."
+          description="클라이언트가 삭제되었거나 다른 계정의 링크일 수 있습니다."
+          actions={<Button label="클라이언트 다시 선택" onClick={() => props.go("tools", { server })} />}
+        />
+      </PageFrame>
+    );
   return state.data ? <ToolEditor {...props} data={state.data} /> : <Loading {...state} />;
 }
-function ToolEditor({
-  data,
-  actor,
-  focus,
-  selectClient,
-  dirty,
-  busy,
-  go,
-  refresh,
-  run,
-}: PageProps & { data: ToolView }) {
+function ToolEditor({ data, actor, selection, dirty, busy, go, refresh, run }: PageProps & { data: ToolView }) {
   const { clients, groups: allGroups, rules, revision, connection } = data;
+  const { server, client } = selection;
+  const sources = server ? allGroups.filter((g) => g.id === server) : allGroups;
   const [query, search] = useState("");
   const needle = query.trim().toLowerCase();
   const groups = !needle
-    ? allGroups
-    : allGroups.flatMap((group) => {
+    ? sources
+    : sources.flatMap((group) => {
         if (group.prefix.toLowerCase().includes(needle)) return [group];
         const tools = group.tools.filter(
           (tool) => tool.name.toLowerCase().includes(needle) || tool.title.toLowerCase().includes(needle),
@@ -114,7 +117,7 @@ function ToolEditor({
   const tiny = useMediaQuery("(max-width: 31em)");
   const narrow = useMediaQuery("(max-width: 24em)");
   const writable = can(actor.grants, "tools", "U");
-  const active = clients.find((c) => c.id === focus) ?? clients[0];
+  const active = clients.find((c) => c.id === client) ?? clients[0];
   const comparison = comparing && !mobile && clients.length > 1;
   const visible = comparison ? clients.slice(start, start + 3) : active ? [active] : [];
   const tools = groups.flatMap((g) => g.tools);
@@ -298,7 +301,7 @@ function ToolEditor({
     );
   }
   function select(id: string) {
-    selectClient(id);
+    go("tools", { client: id, server });
     compare(false);
     offset(0);
     report("");
@@ -334,13 +337,21 @@ function ToolEditor({
             isIconOnly
             onClick={refresh}
           />
-          {manage && (
+          {changes.size > 0 ? (
             <Button
-              label={clients.length ? "클라이언트 관리" : "클라이언트"}
               variant="primary"
-              icon={!tiny && <Icon icon={ComputerDesktopIcon} />}
-              onClick={() => go("clients")}
+              label={"변경 " + changes.size + "건 검토"}
+              onClick={() => showReview(true)}
             />
+          ) : (
+            manage && (
+              <Button
+                label={clients.length ? "클라이언트 관리" : "클라이언트 연결"}
+                variant="primary"
+                icon={!tiny && <Icon icon={ComputerDesktopIcon} />}
+                onClick={() => go("clients")}
+              />
+            )
           )}
         </HStack>
       }
@@ -425,9 +436,27 @@ function ToolEditor({
               }
               description={
                 !revision &&
-                "현재는 기존 기본 권한을 사용합니다. 클라이언트를 등록하면 각 도구의 실행 권한을 설정할 수 있습니다."
+                (manage && writable && can(actor.grants, "clients", "C")
+                  ? "기본 권한을 사용 중입니다. 클라이언트를 등록하면 허용한 도구만 사용할 수 있습니다."
+                  : "현재 기본 권한을 사용합니다. 클라이언트별 제한 설정은 관리자에게 요청하세요.")
               }
             />
+          )}
+          {server && (
+            <HStack gap={2} vAlign="center" wrap="wrap">
+              <Text weight="medium" wordBreak="break-word">
+                {sources.length ? sources[0].prefix + " 서버만 표시 중" : "선택한 서버를 찾을 수 없습니다."}
+              </Text>
+              <Button
+                variant="ghost"
+                size="sm"
+                label="전체 서버 보기"
+                onClick={() => {
+                  search("");
+                  go("tools", { client });
+                }}
+              />
+            </HStack>
           )}
           <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap">
             <Detail>
@@ -458,7 +487,13 @@ function ToolEditor({
               />
             )}
             {connection === "connected" && (
-              <McpConnection mode={connection} destination="/" busy={busy || !!changes.size} run={run} />
+              <McpConnection
+                mode={connection}
+                destination="/tools"
+                selection={{ client, server }}
+                busy={busy || !!changes.size}
+                run={run}
+              />
             )}
             {groups.length > 1 && (
               <Button
@@ -481,7 +516,13 @@ function ToolEditor({
               status="info"
               title="위임 서버를 보려면 MCP 연결이 필요합니다."
               endContent={
-                <McpConnection mode={connection} destination="/" busy={busy || !!changes.size} run={run} />
+                <McpConnection
+                  mode={connection}
+                  destination="/tools"
+                  selection={{ client, server }}
+                  busy={busy || !!changes.size}
+                  run={run}
+                />
               }
             />
           )}
@@ -512,7 +553,18 @@ function ToolEditor({
         <EmptyState title="검색 결과가 없습니다." description="서버 이름 또는 도구 이름을 확인하세요." />
       )}
       {allGroups.length === 0 && (
-        <EmptyState title="사용 가능한 도구가 없습니다." description="기본 권한과 MCP 서버 연결을 확인하세요." />
+        <EmptyState
+          title="사용 가능한 도구가 없습니다."
+          description="기본 권한과 MCP 서버 연결을 확인하세요."
+          actions={
+            <HStack gap={2} wrap="wrap">
+              {can(actor.grants, "permissions") && (
+                <Button label="기본 권한 보기" onClick={() => go("permissions")} />
+              )}
+              {can(actor.grants, "servers") && <Button label="MCP 서버 보기" onClick={() => go("servers")} />}
+            </HStack>
+          }
+        />
       )}
       <VStack paddingInline={tiny ? 2 : 4} paddingBlock={3} gap={1}>
         <CollapsibleGroup

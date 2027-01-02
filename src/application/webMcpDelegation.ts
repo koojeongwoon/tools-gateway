@@ -1,14 +1,16 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { GatewaySession } from "../auth/oauthSession.js";
 import { CatalogError } from "../domain/catalogPublication.js";
+import { consolePath, type ConsoleSelection } from "../domain/consoleRoutes.js";
 
 export interface WebLogin {
   id: string;
   session: GatewaySession;
 }
 
-export type Destination = "/tasks" | "/catalog" | "/";
-type Challenge = { kind: "pending"; state: string; verifier: string; destination: Destination };
+export type Destination = "/tasks" | "/catalog" | "/tools" | "/";
+type Selection = Pick<ConsoleSelection, "client" | "server">;
+type Challenge = { kind: "pending"; state: string; verifier: string; destination: Destination; selection?: Selection };
 type Grant = { kind: "connected"; access: string; refresh?: string; expires: number };
 export type WebGrant = Challenge | Grant | { kind: "exchanging" };
 type Entry = { revision: string; value: WebGrant };
@@ -36,12 +38,12 @@ export class WebMcpDelegation {
 
   constructor(private readonly store: WebGrantStore, private readonly oauth: McpAuthorization) {}
 
-  async begin(login: WebLogin, destination: Destination) {
+  async begin(login: WebLogin, destination: Destination, selection: Selection = {}) {
     const state = nonce();
     const verifier = nonce();
     const challenge = createHash("sha256").update(verifier).digest("base64url");
     const authorizationUrl = this.oauth.authorize(state, challenge);
-    if (!await this.store.put(login, { kind: "pending", state, verifier, destination }, 300)) {
+    if (!await this.store.put(login, { kind: "pending", state, verifier, destination, selection }, 300)) {
       throw new CatalogError(401, "unauthorized");
     }
     return { authorizationUrl };
@@ -50,16 +52,20 @@ export class WebMcpDelegation {
   async complete(login: WebLogin, state: string, code?: string): Promise<string> {
     const entry = await this.store.read(login);
     if (!entry || entry.value.kind !== "pending" || entry.value.state !== state) return "/tasks?mcp=expired";
-    const { destination, verifier } = entry.value;
+    const { destination, verifier, selection } = entry.value;
+    const path = destination === "/tools" || destination === "/catalog"
+      ? consolePath({ ...selection, menu: destination === "/tools" ? "tools" : "catalog" })
+      : destination;
+    const result = path + (path.includes("?") ? "&" : "?") + "mcp=";
     if (!code) {
       await this.store.remove(login, entry.revision);
-      return destination + "?mcp=cancelled";
+      return result + "cancelled";
     }
     try {
       const access = await this.redeem(login, entry, { code, verifier }, AbortSignal.timeout(10_000));
-      if (access) return destination;
+      if (access) return path;
     } catch { /* Never reflect IAM diagnostics or authorization parameters. */ }
-    return destination + "?mcp=failed";
+    return result + "failed";
   }
 
   async connected(login: WebLogin) {

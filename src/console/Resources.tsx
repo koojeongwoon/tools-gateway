@@ -9,9 +9,9 @@ import { Icon } from "@astryxdesign/core/Icon";
 import { List, ListItem } from "@astryxdesign/core/List";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { ArrowPathIcon, PlusIcon } from "@heroicons/react/24/outline";
-import { labels, can } from "../domain/gatewayPermissions";
+import { labels, can, type Workspace } from "../domain/gatewayPermissions";
 import { api, useData, type PageProps } from "./api";
-import { PageFrame, Detail, Pick, Loading, opt } from "./parts";
+import { PageFrame, Detail, McpAddress, Pick, Loading, opt } from "./parts";
 
 const date = (time: string) => new Date(time).toLocaleString("ko-KR");
 interface Upstream {
@@ -47,11 +47,45 @@ interface ActivityRow {
   duration: number;
   expiresAt: string;
 }
-export function Activity({ page, actor, busy, run }: PageProps & { page: "calls" | "changes" | "approvals" }) {
+const callStatus: Record<string, string> = {
+  SUCCESS: "성공",
+  FORBIDDEN: "거부",
+  ERROR: "오류",
+  SECURITY_VIOLATION: "보안 정책 위반",
+};
+const callTitle = (tool: string) => (tool === "gateway.unlisted" ? "목록에 없는 도구" : tool);
+export function Activity({ page, actor, busy, run, go }: PageProps & { page: "calls" | "changes" | "approvals" }) {
   const state = useData<ActivityRow[]>("access/" + page, page === "approvals");
   const [decision, decide] = useState<{ row: ActivityRow; approve: boolean }>();
+  const [query, search] = useState("");
   const pending = page === "approvals";
   if (!state.data) return <Loading {...state} />;
+  const searchLabel = pending
+    ? "요청 ID·클라이언트·도구 검색"
+    : page === "calls"
+      ? "클라이언트·도구·상태 코드 검색"
+      : "변경 내용·작업자 검색";
+  const words = query.toLowerCase().trim().split(/\s+/);
+  const rows = state.data.filter((row) => {
+    const fields =
+      page === "changes"
+        ? [row.actor, row.description]
+        : pending
+          ? [row.id, row.clientId, row.tool]
+          : [row.clientId, row.tool, callTitle(row.tool), row.status, callStatus[row.status], row.code];
+    const text = fields.join(" ").toLowerCase();
+    return words.every((word) => text.includes(word));
+  });
+  const canInspect = can(actor.grants, "clients") && can(actor.grants, "tools");
+  function inspect(clientId: string) {
+    // Match the live profile on demand. A historical OAuth ID is not a policy
+    // identifier and never goes into the browser URL.
+    run(async () => {
+      const { clients } = await api<Workspace>("access/clients");
+      const profile = clients.find((item) => item.clientId === clientId);
+      return profile ? { menu: "tools", client: profile.id } : { menu: "clients" };
+    });
+  }
   return (
     <PageFrame
       title={labels[page]}
@@ -65,10 +99,47 @@ export function Activity({ page, actor, busy, run }: PageProps & { page: "calls"
       action={
         <Button label="새로고침" icon={<Icon icon={ArrowPathIcon} />} isDisabled={busy} onClick={state.reload} />
       }
+      toolbar={
+        (!!state.data.length || !!query) && (
+          <VStack gap={2}>
+            <HStack gap={2} vAlign="center" wrap="wrap">
+              <StackItem size="fill">
+                <TextInput
+                  label={searchLabel}
+                  isLabelHidden
+                  type="search"
+                  size="lg"
+                  startIcon="search"
+                  placeholder={searchLabel}
+                  hasClear
+                  width="100%"
+                  value={query}
+                  onChange={search}
+                />
+              </StackItem>
+              <Detail>
+                {rows.length} / {state.data.length}건
+              </Detail>
+            </HStack>
+            {page === "calls" && rows.some((row) => row.code === 403) && can(actor.grants, "approvals") && (
+              <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                <Detail>403 응답 중 승인 요청 ID를 받은 경우, 실행 승인에서 같은 ID를 확인하세요.</Detail>
+                <Button size="sm" label="승인 요청 보기" onClick={() => go("approvals")} />
+              </HStack>
+            )}
+          </VStack>
+        )
+      }
     >
       {!state.data.length && <EmptyState title={pending ? "대기 중인 요청이 없습니다." : "기록이 없습니다."} />}
+      {!!state.data.length && !rows.length && (
+        <EmptyState
+          title="검색 결과가 없습니다."
+          actions={<Button label="검색 지우기" onClick={() => search("")} />}
+        />
+      )}
       <List hasDividers>
-        {state.data.map((row) => (
+        {rows.map((row) => (
           <ListItem
             key={row.id}
             label={
@@ -84,7 +155,7 @@ export function Activity({ page, actor, busy, run }: PageProps & { page: "calls"
                         ))
                       ) : (
                         <Text weight="semibold" wordBreak="break-word">
-                          {row.tool}
+                          {page === "calls" ? callTitle(row.tool) : row.tool}
                         </Text>
                       )}
                       <Detail>
@@ -100,9 +171,19 @@ export function Activity({ page, actor, busy, run }: PageProps & { page: "calls"
                     </VStack>
                   </StackItem>
                   {page === "calls" && (
-                    <Detail>
-                      {row.status} · {row.code} · {row.duration} ms
-                    </Detail>
+                    <HStack vAlign="center" wrap="wrap" gap={2}>
+                      <Detail>
+                        {callStatus[row.status] ?? row.status} · {row.code} · {row.duration} ms
+                      </Detail>
+                      {row.code === 403 && row.clientId && canInspect && (
+                        <Button
+                          size="sm"
+                          label="클라이언트 확인"
+                          isDisabled={busy}
+                          onClick={() => inspect(row.clientId!)}
+                        />
+                      )}
+                    </HStack>
                   )}
                 </HStack>
                 {pending && can(actor.grants, "approvals", "U") && (
@@ -151,12 +232,9 @@ function Basics() {
   if (!state.data) return <Loading {...state} />;
   const { services, toolPatterns, tools, managed } = state.data;
   return (
-    <PageFrame
-      title={labels.permissions}
-      subtitle="MCP 클라이언트에서는 아래 주소로 OAuth 인증을 진행하세요. 클라이언트 정책은 기존 권한 범위 안에서만 적용됩니다."
-    >
+    <PageFrame title={labels.permissions} subtitle="클라이언트 정책은 기존 권한 범위 안에서만 적용됩니다.">
       <VStack gap={3} padding={4}>
-        <TextInput label="MCP 서버 주소" value={location.origin + "/mcp"} isReadOnly width="100%" />
+        <McpAddress />
         {managed ? (
           <Text>조직에서 배정한 권한을 사용합니다.</Text>
         ) : (
@@ -402,7 +480,8 @@ function Manage({ page, ...props }: PageProps & { page: "servers" | "keys" }) {
       subtitle={
         keys
           ? "API 키의 범위와 상태를 확인합니다. MCP 연결에는 OAuth를 사용합니다."
-          : "직접 등록한 개인 MCP 서버를 관리합니다. 도구별 노출은 도구 실행 권한에서 설정합니다."
+          : "직접 등록한 개인 MCP 서버를 관리합니다." +
+            (can(actor.grants, "tools") ? " 공용·위임 서버의 도구는 도구 실행 권한에서 확인할 수 있습니다." : "")
       }
       action={
         can(actor.grants, page, "C") && (
@@ -415,7 +494,15 @@ function Manage({ page, ...props }: PageProps & { page: "servers" | "keys" }) {
         )
       }
     >
-      {!state.data.length && <EmptyState title={keys ? "발급된 키가 없습니다." : "등록된 개인 서버가 없습니다."} />}
+      {!state.data.length && (
+        <EmptyState
+          title={keys ? "발급된 키가 없습니다." : "등록된 개인 서버가 없습니다."}
+          actions={
+            !keys &&
+            can(actor.grants, "tools") && <Button label="서버별 도구 보기" onClick={() => props.go("tools", {})} />
+          }
+        />
+      )}
       <List hasDividers>
         {state.data.map((item) => {
           const name = "name" in item ? item.name : item.toolPrefix;
@@ -442,14 +529,21 @@ function Manage({ page, ...props }: PageProps & { page: "servers" | "keys" }) {
                   ) : (
                     <>
                       <Detail>
-                        {item.endpointUrl} · {item.isEnabled ? "사용 중" : "사용 중지"}
+                        {item.endpointUrl} · {item.isEnabled ? "사용 설정 켜짐" : "사용 설정 꺼짐"}
                       </Detail>
                       {item.description && <Detail>{item.description}</Detail>}
                     </>
                   )}
                   <HStack gap={2} wrap="wrap" hAlign="end">
+                    {"toolPrefix" in item && can(actor.grants, "tools") && (
+                      <Button label="도구 권한" onClick={() => props.go("tools", { server: item.id })} />
+                    )}
                     {"toolPrefix" in item && can(actor.grants, "catalog") && (
-                      <Button label="공개 설정" variant="ghost" onClick={() => props.go("catalog", item.id)} />
+                      <Button
+                        label="리소스·프롬프트 공개"
+                        variant="ghost"
+                        onClick={() => props.go("catalog", { server: item.id })}
+                      />
                     )}
                     {"toolPrefix" in item && can(actor.grants, page, "U") && (
                       <Button label="설명 수정" onClick={() => edit(item)} />
