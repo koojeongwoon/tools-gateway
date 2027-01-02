@@ -6,7 +6,14 @@ import type { GatewayAccessStore } from "../database/gatewayAccessStore.js";
 import { AccessError, clientScope } from "../domain/clientPolicy.js";
 import { enterpriseAccess } from "../domain/enterpriseAccess.js";
 import { loginUrl, pathMenu } from "../domain/consoleRoutes.js";
-import { can, type AccessContext, type Menu, type Role, type Verb } from "../domain/gatewayPermissions.js";
+import {
+  can,
+  personalRole,
+  type AccessContext,
+  type Menu,
+  type Role,
+  type Verb,
+} from "../domain/gatewayPermissions.js";
 import { CONSOLE_HTML } from "../ui/consoleHtml.js";
 import { sessionCookie } from "./sessionCookie.js";
 
@@ -31,6 +38,9 @@ const routes: Record<string, Requirement> = {
   "POST /api/v1/access/clients": ["clients", "C"],
   "PUT /api/v1/access/clients/:id": ["clients", "U"],
   "DELETE /api/v1/access/clients/:id": ["clients", "D"],
+  "PUT /api/v1/access/setup/clients": ["clients", "C"],
+  "PUT /api/v1/access/setup/tools": ["tools", "U"],
+  "POST /api/v1/access/setup/activate": ["clients", "C"],
   "POST /api/v1/access/tools": ["tools", "R"],
   "PUT /api/v1/access/tools": ["tools", "U"],
   "POST /api/v1/access/check": ["tools", "R"],
@@ -70,7 +80,7 @@ export interface Actor {
   context: AccessContext;
   userId: string;
   scope: string;
-  recheck(menu: Menu, verb: Verb): Promise<void>;
+  recheck(menu: Menu, verb: Verb, additional?: Requirement): Promise<void>;
 }
 
 export async function resolveActor(options: AccessOptions, cookie: string | undefined): Promise<Actor> {
@@ -80,7 +90,7 @@ export async function resolveActor(options: AccessOptions, cookie: string | unde
   const userId = await options.userId(session);
   const system = await options.store.identity(userId);
   const organization = enterpriseAccess(options.config, userId)?.organization;
-  let role: Role = system === "ADMIN" ? "admin" : system === "DEVELOPER" ? "developer" : "personal";
+  let role: Role = personalRole(system);
   if (organization) {
     role = "member";
     if (options.authority && session.serviceAccessVersion) {
@@ -107,13 +117,14 @@ export async function resolveActor(options: AccessOptions, cookie: string | unde
     login: { id, session },
     userId,
     scope,
-    async recheck(menu, verb) {
+    async recheck(menu, verb, additional) {
       const latest = await resolveActor(options, cookie);
       if (
         latest.scope !== scope ||
         latest.userId !== userId ||
         latest.context.role !== role ||
-        !can(latest.context.grants, menu, verb)
+        !can(latest.context.grants, menu, verb) ||
+        (additional && !can(latest.context.grants, ...additional))
       )
         throw new AccessError(403, "menu_denied");
     },
@@ -145,7 +156,8 @@ export function registerManagementAccess(app: FastifyInstance, options: AccessOp
     const origin = request.headers.origin;
     if (
       (origin && origin !== options.origin) ||
-      (method !== "GET" && (origin !== options.origin || request.headers["x-requested-with"] !== "tools-gateway"))
+      (method !== "GET" &&
+        (origin !== options.origin || request.headers["x-requested-with"] !== "tools-gateway"))
     ) {
       return reply.code(403).send({ error: "invalid_origin" });
     }
@@ -160,7 +172,10 @@ export function registerManagementAccess(app: FastifyInstance, options: AccessOp
         if (body?.action === "connectMcp") {
           requirement = [
             body.destination === "/" || body.destination === "/tools"
-              ? "tools" : body.destination === "/tasks" ? "tasks" : "catalog",
+              ? "tools"
+              : body.destination === "/tasks"
+                ? "tasks"
+                : "catalog",
             "R",
           ];
         } else if (typeof body?.action === "string" && Object.hasOwn(actions, body.action)) {

@@ -2,9 +2,11 @@ import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { AccessError, clientProfile, clientProfiles, type Profile } from "../domain/clientPolicy.js";
 import {
+  canPrepareClients,
   maximum,
   menus,
   normalize,
+  personalRole,
   type Grants,
   type Role,
   type RolePolicy,
@@ -22,6 +24,17 @@ export type ApprovalResult = { state: "approved" | "rejected" } | { state: "pend
 export interface Profiles {
   revision: string | null;
   clients: Profile[];
+}
+export interface SetupOwner {
+  scope: string;
+  userId: string;
+  role: Role;
+}
+
+function policyJson(value: Profile[] | Grants) {
+  const json = JSON.stringify(value);
+  if (Buffer.byteLength(json) > 900_000) throw new AccessError(422, "policy_limit");
+  return json;
 }
 
 export class GatewayAccessStore {
@@ -103,8 +116,9 @@ export class GatewayAccessStore {
     value: Profile[] | Grants,
     description: string,
   ) {
-    const json = JSON.stringify(value);
-    if (Buffer.byteLength(json) > 900_000) throw new AccessError(422, "policy_limit");
+    // Only activation may create the first live client policy.
+    if (expected === null && Array.isArray(value)) throw new AccessError(409, "setup_required");
+    const json = policyJson(value);
     const revision = randomUUID();
     return this.transaction(async (tx) => {
       const owner = await tx.query(
@@ -113,6 +127,11 @@ export class GatewayAccessStore {
         [this.tenant, actor, scope.startsWith("role:")],
       );
       if (!owner.rowCount) throw new AccessError(403, "menu_denied");
+      // A role using the default grants has no persisted row to lock yet.
+      if (scope.startsWith("role:") && expected === null)
+        await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 21))", [
+          JSON.stringify([this.tenant, scope]),
+        ]);
       const params = [this.tenant, scope, revision, actor, json];
       const result =
         expected === null
@@ -128,6 +147,113 @@ export class GatewayAccessStore {
             );
       if (!result.rowCount) throw new AccessError(409, "access_changed");
       await this.record(tx, scope, actor, description);
+      return revision;
+    });
+  }
+
+  async setup(scope: string, userId: string): Promise<Profiles> {
+    const {
+      rows: [row],
+    } = await this.pool.query<{ revision: string; document: unknown }>(
+      "SELECT revision,document FROM gateway_client_setups WHERE tenant_id=$1 AND scope=$2 AND owner_id=$3",
+      [this.tenant, scope, userId],
+    );
+    return row
+      ? { revision: row.revision, clients: clientProfiles.parse(row.document) }
+      : { revision: null, clients: [] };
+  }
+
+  // A first policy has no row to lock. Serialize only setup writes for this
+  // tenant + scope, including the first save in a different manager's tab.
+  private async lockSetup(tx: PoolClient, { scope, userId, role }: SetupOwner, expected: string | null) {
+    await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 21))", [
+      JSON.stringify([this.tenant, scope]),
+    ]);
+    const owner = await tx.query<{ system_role: string }>(
+      `SELECT system_role FROM users WHERE tenant_id=$1 AND id=$2 AND is_active AND lifecycle_status='ACTIVE' FOR SHARE`,
+      [this.tenant, userId],
+    );
+    const system = owner.rows[0]?.system_role;
+    if (
+      !system ||
+      (role === "manager"
+        ? !scope.startsWith("organization:")
+        : role !== personalRole(system) || scope !== "user:" + userId)
+    )
+      throw new AccessError(403, "menu_denied");
+    await tx.query("SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 21))", [
+      JSON.stringify([this.tenant, "role:" + role]),
+    ]);
+    const policy = await tx.query<{ document: Grants }>(
+      "SELECT document FROM gateway_access_policies WHERE tenant_id=$1 AND scope=$2 FOR SHARE",
+      [this.tenant, "role:" + role],
+    );
+    if (!canPrepareClients(policy.rows[0]?.document ?? maximum[role]))
+      throw new AccessError(403, "menu_denied");
+    const active = await tx.query("SELECT 1 FROM gateway_access_policies WHERE tenant_id=$1 AND scope=$2", [
+      this.tenant,
+      scope,
+    ]);
+    if (active.rowCount) throw new AccessError(409, "setup_active");
+    const current = await tx.query<{ revision: string }>(
+      "SELECT revision FROM gateway_client_setups WHERE tenant_id=$1 AND scope=$2 AND owner_id=$3 FOR UPDATE",
+      [this.tenant, scope, userId],
+    );
+    if ((current.rows[0]?.revision ?? null) !== expected) throw new AccessError(409, "setup_changed");
+  }
+
+  async saveSetup(owner: SetupOwner, expected: string | null, clients: Profile[]) {
+    const json = policyJson(clients);
+    return this.transaction(async (tx) => {
+      await this.lockSetup(tx, owner, expected);
+      const key = [this.tenant, owner.scope, owner.userId];
+      if (!clients.length) {
+        await tx.query(
+          "DELETE FROM gateway_client_setups WHERE tenant_id=$1 AND scope=$2 AND owner_id=$3",
+          key,
+        );
+        return null;
+      }
+      const revision = randomUUID();
+      await tx.query(
+        `INSERT INTO gateway_client_setups(tenant_id,scope,owner_id,revision,document)
+         VALUES ($1,$2,$3,$4,$5)
+         ON CONFLICT (tenant_id,scope,owner_id) DO UPDATE SET
+         revision=EXCLUDED.revision,document=EXCLUDED.document,updated_at=clock_timestamp()`,
+        [...key, revision, json],
+      );
+      return revision;
+    });
+  }
+
+  async activateSetup(
+    owner: SetupOwner,
+    expected: string,
+    reviewed: ReadonlySet<string>,
+    description: string,
+  ) {
+    const { scope, userId } = owner;
+    const revision = randomUUID();
+    return this.transaction(async (tx) => {
+      await this.lockSetup(tx, owner, expected);
+      // Check for a newly observed app after any wait for the setup lock.
+      if ((await this.seen(scope, tx)).some((c) => !reviewed.has(c.clientId)))
+        throw new AccessError(409, "setup_seen_changed");
+      // Copy precisely the reviewed document. No empty active state and no
+      // partial writes, even when the audit insert fails.
+      const result = await tx.query(
+        `INSERT INTO gateway_access_policies(tenant_id,scope,revision,updated_by,document)
+         SELECT tenant_id,scope,$5,owner_id,document FROM gateway_client_setups
+         WHERE tenant_id=$1 AND scope=$2 AND owner_id=$3 AND revision=$4
+         ON CONFLICT DO NOTHING`,
+        [this.tenant, scope, userId, expected, revision],
+      );
+      if (!result.rowCount) throw new AccessError(409, "setup_changed");
+      await this.record(tx, scope, userId, description);
+      await tx.query("DELETE FROM gateway_client_setups WHERE tenant_id=$1 AND scope=$2", [
+        this.tenant,
+        scope,
+      ]);
       return revision;
     });
   }
@@ -152,12 +278,12 @@ export class GatewayAccessStore {
     );
   }
 
-  async seen(scope: string) {
+  async seen(scope: string, db: Pool | PoolClient = this.pool) {
     return (
-      await this.pool.query<{ clientId: string; lastSeen: Date }>(
+      await db.query<{ clientId: string; lastSeen: Date }>(
         `SELECT client_id AS "clientId",last_seen AS "lastSeen" FROM gateway_client_observations
        WHERE tenant_id=$1 AND scope=$2 AND last_seen > now()-interval '30 days'
-       ORDER BY last_seen DESC LIMIT 64`,
+       ORDER BY last_seen DESC, client_id LIMIT 64`,
         [this.tenant, scope],
       )
     ).rows;
@@ -256,12 +382,19 @@ export class GatewayAccessStore {
         )
       ).rows[0];
       if (!row) throw new AccessError(409, "approval_expired");
-      await this.record(tx, scope, user, [row.client_id, row.tool, approve ? "1회 승인" : "거절", id].join(" · "));
+      await this.record(
+        tx,
+        scope,
+        user,
+        [row.client_id, row.tool, approve ? "1회 승인" : "거절", id].join(" · "),
+      );
     });
   }
 
   async prune() {
     await this.pool.query("DELETE FROM gateway_execution_approvals WHERE expires_at <= now()");
-    await this.pool.query("DELETE FROM gateway_client_observations WHERE last_seen <= now()-interval '30 days'");
+    await this.pool.query(
+      "DELETE FROM gateway_client_observations WHERE last_seen <= now()-interval '30 days'",
+    );
   }
 }

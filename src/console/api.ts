@@ -4,6 +4,12 @@ import { loginUrl, type ConsoleRoute, type ConsoleSelection } from "../domain/co
 
 const messages: Record<string, string> = {
   access_changed: "다른 곳에서 정책을 변경했습니다. 새로고침 후 다시 검토하세요.",
+  setup_required: "클라이언트에서 초안에 앱을 추가하고 도구 권한을 설정한 뒤 활성화하세요.",
+  setup_changed: "다른 화면에서 초안을 수정했습니다. 새로고침 후 최신 초안을 다시 검토하세요.",
+  setup_active: "이미 클라이언트별 권한이 활성화되었습니다. 새로고침해 현재 권한을 확인하세요.",
+  setup_catalog_changed:
+    "도구 연결이나 기본 권한이 바뀌었습니다. 최신 목록에서 대상 서버와 도구를 다시 확인하세요.",
+  setup_seen_changed: "검토 후 새 앱이 연결되었습니다. 차단되는 앱 목록을 다시 확인하세요.",
   approval_expired: "이미 처리했거나 만료된 요청입니다. 목록을 새로고침하세요.",
   client_exists: "같은 이름이나 OAuth 클라이언트 ID가 이미 등록되어 있습니다.",
   menu_denied: "이 작업에 필요한 권한이 없습니다. 새로고침하면 현재 권한이 반영됩니다.",
