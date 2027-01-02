@@ -1,6 +1,13 @@
 import { useState } from "react";
 import { HStack, VStack, StackItem } from "@astryxdesign/core/Layout";
-import { Table, TableHeader, TableHeaderCell, TableRow, TableBody, TableCell } from "@astryxdesign/core/Table";
+import {
+  Table,
+  TableHeader,
+  TableHeaderCell,
+  TableRow,
+  TableBody,
+  TableCell,
+} from "@astryxdesign/core/Table";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { Icon } from "@astryxdesign/core/Icon";
@@ -40,6 +47,7 @@ import {
 import { api, useData, type PageProps } from "./api";
 import { Detail, Loading, PageFrame, Pick, Pending, Review, opt } from "./parts";
 import { McpConnection } from "./mcp";
+import { SetupReview, SetupSteps } from "./ClientSetup";
 
 const inventoryRequest = {};
 
@@ -78,9 +86,17 @@ function ToolTitle({ tool }: { tool: ToolChoice }) {
 }
 const key = (id: string, name: string) => id + ":" + name;
 export function Tools(props: PageProps) {
+  const [review, setReview] = useState<string>();
+  if (review) return <SetupReview {...props} expected={review} back={() => setReview(undefined)} />;
+  return <WorkspaceEditor {...props} reviewSetup={setReview} />;
+}
+
+type EditorProps = PageProps & { reviewSetup(revision: string): void };
+
+function WorkspaceEditor(props: EditorProps) {
   const state = useData<ToolView>("access/tools", false, inventoryRequest);
   const { client, server } = props.selection;
-  if (state.data && client && !state.data.clients.some((c) => c.id === client))
+  if (state.data && client && !(state.data.setup ?? state.data).clients.some((c) => c.id === client))
     return (
       <PageFrame title="도구 실행 권한">
         <EmptyState
@@ -92,8 +108,19 @@ export function Tools(props: PageProps) {
     );
   return state.data ? <ToolEditor {...props} data={state.data} /> : <Loading {...state} />;
 }
-function ToolEditor({ data, actor, selection, dirty, busy, go, refresh, run }: PageProps & { data: ToolView }) {
-  const { clients, groups: allGroups, rules, revision, connection } = data;
+function ToolEditor({
+  data,
+  actor,
+  selection,
+  dirty,
+  busy,
+  go,
+  refresh,
+  run,
+  reviewSetup,
+}: EditorProps & { data: ToolView }) {
+  const { groups: allGroups, connection, setup } = data;
+  const { clients, rules, revision } = setup ?? data;
   const { server, client } = selection;
   const sources = server ? allGroups.filter((g) => g.id === server) : allGroups;
   const [query, search] = useState("");
@@ -111,20 +138,28 @@ function ToolEditor({ data, actor, selection, dirty, busy, go, refresh, run }: P
   const [folded, fold] = useState<Record<string, string[]>>({});
   const [review, showReview] = useState(false);
   const [comparing, compare] = useState(false);
-  const [start, offset] = useState(0);
+  const [cursor, offset] = useState(0);
   const [test, report] = useState("");
   const mobile = useMediaQuery("(max-width: 42em)");
   const tiny = useMediaQuery("(max-width: 31em)");
   const narrow = useMediaQuery("(max-width: 24em)");
+  const pageSize = useMediaQuery("(max-width: 63em)") ? 2 : 3;
+  const start = Math.floor(cursor / pageSize) * pageSize;
   const writable = can(actor.grants, "tools", "U");
   const active = clients.find((c) => c.id === client) ?? clients[0];
   const comparison = comparing && !mobile && clients.length > 1;
-  const visible = comparison ? clients.slice(start, start + 3) : active ? [active] : [];
+  const visible = comparison ? clients.slice(start, start + pageSize) : active ? [active] : [];
   const tools = groups.flatMap((g) => g.tools);
   const panel = (comparison ? "compare" : (active?.id ?? "default")) + (needle ? ":search" : "");
   const open = groups.map((g) => g.id).filter((id) => !folded[panel]?.includes(id));
   const saved = new Map(rules.map((rule) => [key(rule.id, rule.tool), rule]));
   const entries = Array.from(changes.values());
+  const available = new Set(allGroups.flatMap((g) => g.tools.filter((t) => t.available).map((t) => t.name)));
+  const outdated = setup
+    ? rules.filter(
+        (rule) => !changes.has(key(rule.id, rule.tool)) && (rule.stale || !available.has(rule.tool)),
+      )
+    : [];
   const title = (id: string) => clients.find((c) => c.id === id)!.name;
   const details = entries.map((item) => {
     const id = key(item.id, item.tool);
@@ -170,7 +205,14 @@ function ToolEditor({ data, actor, selection, dirty, busy, go, refresh, run }: P
       );
     if (!writable) return <ModeValue mode={mode} />;
     if (previous && (!tool.available || previous.stale) && !changes.has(id)) {
-      return <Button label="기존 권한 회수" size="sm" onClick={() => change(client, tool, "deny")} />;
+      return (
+        <Button
+          label={setup ? "초안에서 차단" : "기존 권한 회수"}
+          size="sm"
+          isDisabled={busy}
+          onClick={() => change(client, tool, "deny")}
+        />
+      );
     }
     return (
       <Pick
@@ -190,7 +232,9 @@ function ToolEditor({ data, actor, selection, dirty, busy, go, refresh, run }: P
     return active && group.filter((t) => t.available && value(active, t) !== "deny").length;
   }
   const summary = (items: ToolChoice[]) =>
-    active && !comparison ? count(items) + " / " + items.length + "개 노출" : "도구 " + items.length + "개";
+    active && !comparison
+      ? count(items) + " / " + items.length + (setup ? "개 노출 예정" : "개 노출")
+      : "도구 " + items.length + "개";
   function check(tool: ToolChoice) {
     run(async () => {
       const result = await api<{ mode: Mode; available: boolean }>("access/check", "POST", {
@@ -198,9 +242,11 @@ function ToolEditor({ data, actor, selection, dirty, busy, go, refresh, run }: P
         tool: tool.name,
       });
       report(
-        [active.name, tool.name, result.available ? modes[result.mode] : "서버 또는 기본 권한 확인 필요"].join(
-          " · ",
-        ),
+        [
+          active.name,
+          tool.name,
+          result.available ? modes[result.mode] : "서버 또는 기본 권한 확인 필요",
+        ].join(" · "),
       );
       window.scrollTo({ top: 0, behavior: "instant" });
     });
@@ -239,7 +285,9 @@ function ToolEditor({ data, actor, selection, dirty, busy, go, refresh, run }: P
             {group.tools.map((t) => (
               <TableRow key={t.name}>
                 <TableHeaderCell scope="row">
-                  <ToolTitle tool={t} />
+                  <VStack width={224}>
+                    <ToolTitle tool={t} />
+                  </VStack>
                 </TableHeaderCell>
                 {visible.map((c) => (
                   <TableCell key={c.id}>{policy(c, t)}</TableCell>
@@ -259,18 +307,23 @@ function ToolEditor({ data, actor, selection, dirty, busy, go, refresh, run }: P
                 <HStack width={136} vAlign="center">
                   {policy(active, t)}
                 </HStack>
-                <HStack gap={1} hAlign="center" vAlign="center" width={tiny ? undefined : 70}>
+                <HStack gap={1} hAlign="center" vAlign="center" width={tiny ? undefined : setup ? 92 : 70}>
                   <Icon icon={shown ? EyeIcon : EyeSlashIcon} color="secondary" size="sm" />
-                  <Detail>{shown ? "노출" : "숨김"}</Detail>
+                  <Detail>
+                    {shown ? "노출" : "숨김"}
+                    {setup && " 예정"}
+                  </Detail>
                 </HStack>
-                <Button
-                  isIconOnly
-                  label={t.title + " 권한 확인"}
-                  icon={<Icon icon={BeakerIcon} />}
-                  variant="ghost"
-                  isDisabled={busy || !!changes.size}
-                  onClick={() => check(t)}
-                />
+                {!setup && (
+                  <Button
+                    isIconOnly
+                    label={t.title + " 권한 확인"}
+                    icon={<Icon icon={BeakerIcon} />}
+                    variant="ghost"
+                    isDisabled={busy || !!changes.size}
+                    onClick={() => check(t)}
+                  />
+                )}
               </>
             ) : (
               <Detail>{revision ? "차단" : "기본 권한"}</Detail>
@@ -307,6 +360,42 @@ function ToolEditor({ data, actor, selection, dirty, busy, go, refresh, run }: P
     report("");
   }
   const manage = can(actor.grants, "clients");
+  function saveSetup(review: boolean) {
+    if (!setup || busy) return;
+    if (!entries.length) {
+      if (review) reviewSetup(setup.revision);
+      return;
+    }
+    run(
+      async () => {
+        const saved = await api<{ revision: string }>("access/setup/tools", "PUT", {
+          revision: setup.revision,
+          catalogRevision: setup.catalogRevision,
+          changes: entries,
+        });
+        if (review) {
+          dirty(false);
+          reviewSetup(saved.revision);
+        }
+      },
+      review ? undefined : "도구 권한을 초안에 저장했습니다. 기존 권한은 유지됩니다.",
+    );
+  }
+  const setupActions = setup && (
+    <HStack gap={2} wrap="wrap" vAlign="center">
+      {changes.size > 0 ? (
+        <Button label="초안 저장" onClick={() => saveSetup(false)} isDisabled={busy} />
+      ) : (
+        <Button label="클라이언트 편집" onClick={() => go("clients")} isDisabled={busy} />
+      )}
+      <Button
+        label={changes.size ? "저장 후 검토" : "활성화 검토"}
+        variant="primary"
+        isDisabled={busy || outdated.length > 0}
+        onClick={() => saveSetup(true)}
+      />
+    </HStack>
+  );
   if (review)
     return (
       <Review
@@ -329,7 +418,7 @@ function ToolEditor({ data, actor, selection, dirty, busy, go, refresh, run }: P
     <PageFrame
       title="도구 실행 권한"
       action={
-        <HStack gap={1}>
+        <HStack gap={1} wrap="wrap" vAlign="center">
           <Button
             variant="ghost"
             label="새로고침"
@@ -337,7 +426,9 @@ function ToolEditor({ data, actor, selection, dirty, busy, go, refresh, run }: P
             isIconOnly
             onClick={refresh}
           />
-          {changes.size > 0 ? (
+          {setup ? (
+            setupActions
+          ) : changes.size > 0 ? (
             <Button
               variant="primary"
               label={"변경 " + changes.size + "건 검토"}
@@ -346,7 +437,13 @@ function ToolEditor({ data, actor, selection, dirty, busy, go, refresh, run }: P
           ) : (
             manage && (
               <Button
-                label={clients.length ? "클라이언트 관리" : "클라이언트 연결"}
+                label={
+                  clients.length
+                    ? "클라이언트 관리"
+                    : !revision && writable && can(actor.grants, "clients", "C")
+                      ? "최초 설정 시작"
+                      : "클라이언트 연결"
+                }
                 variant="primary"
                 icon={!tiny && <Icon icon={ComputerDesktopIcon} />}
                 onClick={() => go("clients")}
@@ -357,19 +454,48 @@ function ToolEditor({ data, actor, selection, dirty, busy, go, refresh, run }: P
       }
       toolbar={
         <VStack gap={3}>
+          {setup && (
+            <>
+              <SetupSteps step={1} />
+              <Text color="secondary" textWrap="pretty">
+                내 초안 · 클라이언트 {clients.length}개 · 현재는 기존 권한이 유지됩니다. 활성화한 뒤에만 아래
+                설정이 적용됩니다.
+              </Text>
+              {outdated.length > 0 && (
+                <Banner
+                  status="warning"
+                  title={"초안에서 다시 확인할 도구 권한 " + outdated.length + "건"}
+                  description={
+                    <VStack gap={1}>
+                      {outdated.slice(0, 5).map((rule) => (
+                        <Text key={key(rule.id, rule.tool)} wordBreak="break-word">
+                          {title(rule.id)} · {rule.tool}
+                        </Text>
+                      ))}
+                      {outdated.length > 5 && <Text>외 {outdated.length - 5}건</Text>}
+                      <Text>
+                        연결을 확인한 뒤 새로고침하거나 해당 앱에서 도구를 차단하세요. 모든 앱과 서버를
+                        확인해야 활성화할 수 있습니다.
+                      </Text>
+                    </VStack>
+                  }
+                />
+              )}
+            </>
+          )}
           {active ? (
             <HStack vAlign="center" wrap="wrap" gap={2} hAlign="between">
               {comparison ? (
                 <HStack vAlign="center" gap={2}>
                   <Text weight="semibold">클라이언트 비교</Text>
-                  {clients.length > 3 && (
+                  {clients.length > pageSize && (
                     <>
                       <Button
                         label="이전 클라이언트"
                         isIconOnly
                         icon={<Icon icon={ArrowLeftIcon} />}
                         isDisabled={!start}
-                        onClick={() => offset(start - 3)}
+                        onClick={() => offset(start - pageSize)}
                       />
                       <Detail>
                         {start + 1}–{start + visible.length} / {clients.length}
@@ -378,8 +504,8 @@ function ToolEditor({ data, actor, selection, dirty, busy, go, refresh, run }: P
                         label="다음 클라이언트"
                         isIconOnly
                         icon={<Icon icon={ArrowRightIcon} />}
-                        isDisabled={start + 3 >= clients.length}
-                        onClick={() => offset(start + 3)}
+                        isDisabled={start + pageSize >= clients.length}
+                        onClick={() => offset(start + pageSize)}
                       />
                     </>
                   )}
@@ -437,7 +563,7 @@ function ToolEditor({ data, actor, selection, dirty, busy, go, refresh, run }: P
               description={
                 !revision &&
                 (manage && writable && can(actor.grants, "clients", "C")
-                  ? "기본 권한을 사용 중입니다. 클라이언트를 등록하면 허용한 도구만 사용할 수 있습니다."
+                  ? "현재는 기본 권한을 사용합니다. 최초 설정에서 여러 앱의 도구 권한을 준비한 뒤 한 번에 활성화하세요."
                   : "현재 기본 권한을 사용합니다. 클라이언트별 제한 설정은 관리자에게 요청하세요.")
               }
             />
@@ -459,16 +585,18 @@ function ToolEditor({ data, actor, selection, dirty, busy, go, refresh, run }: P
             </HStack>
           )}
           <HStack gap={2} vAlign="center" hAlign="between" wrap="wrap">
-            <Detail>
-              {actor.organization ?? "내 계정"} ·{" "}
-              {comparison ? "클라이언트 " + clients.length + "개" : (active?.clientId ?? "연결된 도구")}
-              {(needle ? " · 검색 결과 " : " · ") +
-                "서버 " +
-                groups.length +
-                "개 · " +
-                summary(tools) +
-                (writable ? "" : " · 조회 전용")}
-            </Detail>
+            <VStack maxWidth="100%">
+              <Detail>
+                {actor.organization ?? "내 계정"} ·{" "}
+                {comparison ? "클라이언트 " + clients.length + "개" : (active?.clientId ?? "연결된 도구")}
+                {(needle ? " · 검색 결과 " : " · ") +
+                  "서버 " +
+                  groups.length +
+                  "개 · " +
+                  summary(tools) +
+                  (writable ? "" : " · 조회 전용")}
+              </Detail>
+            </VStack>
             {allGroups.length > 0 && (
               <TextInput
                 label="서버·도구 검색"
@@ -539,12 +667,31 @@ function ToolEditor({ data, actor, selection, dirty, busy, go, refresh, run }: P
         </VStack>
       }
       footer={
-        changes.size ? (
+        setup ? (
+          <HStack gap={2} wrap="wrap" hAlign="between" vAlign="center">
+            {changes.size ? (
+              <HStack gap={2} vAlign="center" wrap="wrap">
+                <Text color="accent" weight="medium">
+                  미저장 {changes.size}건
+                </Text>
+                <Button
+                  variant="ghost"
+                  label="되돌리기"
+                  isDisabled={busy}
+                  onClick={() => update(new Map())}
+                />
+              </HStack>
+            ) : (
+              <Detail>활성화 전에 모든 앱의 설정을 함께 검토합니다.</Detail>
+            )}
+            {setupActions}
+          </HStack>
+        ) : changes.size ? (
           <Pending changes={details} review={() => showReview(true)} reset={() => update(new Map())} />
         ) : (
           <Detail>
-            승인 필요로 설정한 도구는 실행 승인 메뉴에서 한 번씩 허용합니다. 차단한 도구는 목록에 표시되지 않으며
-            직접 호출도 거부됩니다.
+            승인 필요로 설정한 도구는 실행 승인 메뉴에서 한 번씩 허용합니다. 차단한 도구는 목록에 표시되지
+            않으며 직접 호출도 거부됩니다.
           </Detail>
         )
       }

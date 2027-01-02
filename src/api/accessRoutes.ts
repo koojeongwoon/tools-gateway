@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { z } from "zod";
 import type { GatewayAccessStore, Profiles } from "../database/gatewayAccessStore.js";
@@ -13,6 +13,7 @@ import {
 } from "../domain/clientPolicy.js";
 import {
   can,
+  canPrepareClients,
   labels,
   maximum,
   menus,
@@ -21,6 +22,7 @@ import {
   roleNames,
   roles,
   type Grants,
+  type GrantChange,
   type Menu,
   type ToolGroup,
   type ToolView,
@@ -28,7 +30,9 @@ import {
 import type { Actor } from "./managementAccess.js";
 
 const revision = z.uuid().nullable();
-const create = z.object({ revision, clientId: oauthClientId, name: clientName, activate: z.boolean() }).strict();
+const create = z
+  .object({ revision, clientId: oauthClientId, name: clientName, activate: z.boolean() })
+  .strict();
 const rename = z.object({ revision, name: clientName }).strict();
 const remove = z.object({ revision }).strict();
 const update = z
@@ -49,8 +53,24 @@ const edit = z
   })
   .strict();
 const response = z.object({ approve: z.boolean() }).strict();
+const setupClients = z
+  .object({
+    revision,
+    clients: z.array(z.object({ name: clientName, clientId: oauthClientId }).strict()).max(64),
+  })
+  .strict();
+const setupTools = edit.extend({ catalogRevision: z.string().length(64) });
+const activate = z
+  .object({
+    revision: z.uuid(),
+    activate: z.literal(true),
+    confirmBlocked: z.boolean(),
+    excluded: z.array(oauthClientId).max(64),
+  })
+  .strict();
 const invalid = () => new AccessError(400, "invalid_request");
 const conflict = () => new AccessError(409, "access_changed");
+const changed = () => new AccessError(409, "setup_changed");
 const denied = () => new AccessError(403, "menu_denied");
 
 function parse<T>(schema: z.ZodType<T>, data: unknown) {
@@ -70,13 +90,20 @@ function findClient(profiles: Profiles, id: string) {
   return client;
 }
 
-function toolView(profiles: Profiles, inventory: Inventory): ToolView {
+// Do not expose endpoint or credential fingerprints. A changed connection
+// between rendering the editor and saving a grant requires a fresh inventory.
+function catalogRevision(inventory: Inventory) {
+  const bindings = inventory.sources.map((s) => [s.id, s.prefix, s.signature]).sort();
+  return createHash("sha256").update(JSON.stringify(bindings)).digest("hex");
+}
+
+function toolView(profiles: Profiles, inventory: Inventory, setup?: Profiles): ToolView {
   const { sources, connection } = inventory;
   const groups: ToolGroup[] = sources.map(({ signature: _, ...group }) => group);
   const rules: ToolView["rules"] = [];
   // Keep previous grants revocable when discovery is temporarily unavailable.
   const missing = new Map<string, ToolGroup>();
-  for (const client of profiles.clients) {
+  for (const client of (setup ?? profiles).clients) {
     for (const rule of client.rules) {
       const prefix = rule.tool.split(".", 1)[0]!;
       const original = sources.find((s) => s.prefix === prefix);
@@ -106,14 +133,55 @@ function toolView(profiles: Profiles, inventory: Inventory): ToolView {
     revision: profiles.revision,
     clients: publicClients(profiles),
     connection,
-    rules,
+    rules: setup ? [] : rules,
+    ...(setup?.revision && {
+      setup: {
+        revision: setup.revision,
+        clients: publicClients(setup),
+        rules,
+        catalogRevision: catalogRevision(inventory),
+      },
+    }),
     groups: [...groups, ...missing.values()],
   };
 }
 
+function applyEdits(profiles: Profiles, changes: GrantChange[], inventory?: Inventory) {
+  const changed = new Set<string>();
+  const details: string[] = [];
+  for (const item of changes) {
+    const key = item.id + ":" + item.tool;
+    if (changed.has(key)) throw invalid();
+    changed.add(key);
+    const client = findClient(profiles, item.id);
+    const existing = client.rules.find((r) => r.tool === item.tool);
+    client.rules = client.rules.filter((r) => r.tool !== item.tool);
+    if (item.mode !== "deny") {
+      const source = inventory?.sources.find((s) => s.tools.some((t) => t.available && t.name === item.tool));
+      if (!source || source.state !== "ready") throw new AccessError(403, "tool_unavailable");
+      client.rules.push({ tool: item.tool, signature: source.signature, mode: item.mode });
+    } else if (!existing) throw invalid();
+    details.push(
+      client.name + " · " + item.tool + " " + modes[existing?.mode ?? "deny"] + " → " + modes[item.mode],
+    );
+  }
+  if (!clientProfiles.safeParse(profiles.clients).success) throw new AccessError(422, "policy_limit");
+  return details.join("\n");
+}
+
 type AccessStore = Pick<
   GatewayAccessStore,
-  "profiles" | "save" | "seen" | "role" | "changes" | "calls" | "pending" | "respond"
+  | "profiles"
+  | "save"
+  | "setup"
+  | "saveSetup"
+  | "activateSetup"
+  | "seen"
+  | "role"
+  | "changes"
+  | "calls"
+  | "pending"
+  | "respond"
 >;
 interface Options {
   store: AccessStore;
@@ -123,6 +191,13 @@ interface Options {
 
 export function registerAccessRoutes(app: FastifyInstance, options: Options) {
   const { store } = options;
+  const owner = ({ scope, userId, context }: Actor) => ({ scope, userId, role: context.role });
+  async function loadSetup(actor: Actor, expected: string | null) {
+    if ((await store.profiles(actor.scope)).revision !== null) throw new AccessError(409, "setup_active");
+    const setup = await store.setup(actor.scope, actor.userId);
+    if (setup.revision !== expected) throw changed();
+    return setup;
+  }
   const shutdown = new AbortController();
   app.addHook("preClose", async () => shutdown.abort());
   function route(
@@ -146,6 +221,8 @@ export function registerAccessRoutes(app: FastifyInstance, options: Options) {
         try {
           if (Object.keys(request.query as object).length) throw invalid();
           const actor = options.actor(request);
+          const preparing = path.startsWith("/setup/");
+          if (preparing && !canPrepareClients(actor.context.grants)) throw denied();
           return await handler(actor, request, reply, async () => {
             const inventory = await options.inventory.read(
               actor.userId,
@@ -154,7 +231,10 @@ export function registerAccessRoutes(app: FastifyInstance, options: Options) {
               AbortSignal.any([controller.signal, shutdown.signal]),
             );
             // Network discovery can be slow enough for an administrator to revoke access.
-            await actor.recheck("tools", method === "PUT" ? "U" : "R");
+            const readsDraft =
+              path === "/tools" && method === "POST" && canPrepareClients(actor.context.grants);
+            if (preparing || readsDraft) await actor.recheck("tools", "U", ["clients", "C"]);
+            else await actor.recheck("tools", method === "PUT" ? "U" : "R");
             return inventory;
           });
         } catch (error) {
@@ -195,19 +275,83 @@ export function registerAccessRoutes(app: FastifyInstance, options: Options) {
     );
     return { role, revision: version, grants };
   });
-  route("GET", "/clients", async ({ scope, context }) => {
+  route("GET", "/clients", async ({ scope, context, userId }) => {
     const profiles = await store.profiles(scope);
+    const setup =
+      !profiles.revision && canPrepareClients(context.grants) ? await store.setup(scope, userId) : undefined;
     return {
       revision: profiles.revision,
       clients: publicClients(profiles),
       seen: can(context.grants, "clients", "C") ? await store.seen(scope) : [],
+      ...(setup?.revision && {
+        setup: {
+          revision: setup.revision,
+          clients: publicClients(setup),
+          rules: setup.clients.flatMap(({ id, rules }) =>
+            rules.map(({ tool, mode }) => ({ id, tool, mode })),
+          ),
+        },
+      }),
     };
+  });
+  route("PUT", "/setup/clients", async (actor, req) => {
+    const input = parse(setupClients, req.body);
+    const before = await loadSetup(actor, input.revision);
+    if (!input.clients.length && !before.revision) throw invalid();
+    const names = new Set<string>();
+    const ids = new Set<string>();
+    const clients = input.clients.map(({ name, clientId }) => {
+      if (names.has(name) || ids.has(clientId)) throw new AccessError(409, "client_exists");
+      names.add(name);
+      ids.add(clientId);
+      // Preserve grants only for the same OAuth identity, never by position or display name.
+      const existing = before.clients.find((c) => c.clientId === clientId);
+      return { id: existing?.id ?? randomUUID(), name, clientId, rules: existing?.rules ?? [] };
+    });
+    const version = await store.saveSetup(owner(actor), input.revision, clients);
+    return { revision: version, clients: publicClients({ revision: version, clients }) };
+  });
+  route("PUT", "/setup/tools", async (actor, req, _reply, inventory) => {
+    const input = parse(setupTools, req.body);
+    const setup = await loadSetup(actor, input.revision);
+    const catalog = input.changes.some((item) => item.mode !== "deny") ? await inventory() : undefined;
+    if (catalog && catalogRevision(catalog) !== input.catalogRevision)
+      throw new AccessError(409, "setup_catalog_changed");
+    applyEdits(setup, input.changes, catalog);
+    return { revision: await store.saveSetup(owner(actor), input.revision, setup.clients) };
+  });
+  route("POST", "/setup/activate", async (actor, req, _reply, inventory) => {
+    const input = parse(activate, req.body);
+    const setup = await loadSetup(actor, input.revision);
+    if (!setup.clients.length || (!input.confirmBlocked && setup.clients.some((c) => !c.rules.length)))
+      throw invalid();
+    const grants = setup.clients.flatMap((c) => c.rules);
+    if (grants.length) {
+      const catalog = await inventory();
+      const available = new Map<string, string>();
+      for (const source of catalog.sources) {
+        if (source.state !== "ready") continue;
+        for (const tool of source.tools) if (tool.available) available.set(tool.name, source.signature);
+      }
+      if (grants.some((rule) => available.get(rule.tool) !== rule.signature))
+        throw new AccessError(409, "setup_catalog_changed");
+    } else await actor.recheck("tools", "U", ["clients", "C"]);
+    const reviewed = new Set([...setup.clients.map((c) => c.clientId), ...input.excluded]);
+    const details = setup.clients.map((client) => {
+      const rules = client.rules.map((r) => r.tool + " " + modes[r.mode]).join(", ");
+      return [client.name, client.clientId, rules || "모두 차단"].join(" · ");
+    });
+    const description = ["클라이언트별 권한 활성화 · " + setup.clients.length + "개", ...details].join("\n");
+    return { revision: await store.activateSetup(owner(actor), input.revision, reviewed, description) };
   });
   route("POST", "/clients", async ({ scope, userId, context }, req, reply) => {
     const input = parse(create, req.body);
     const profiles = await store.profiles(scope);
     if (profiles.revision !== input.revision) throw conflict();
-    if (!profiles.revision && (!input.activate || !can(context.grants, "tools", "U"))) throw denied();
+    if (!profiles.revision) {
+      if (!input.activate || !can(context.grants, "tools", "U")) throw denied();
+      throw new AccessError(409, "setup_required");
+    }
     if (profiles.clients.some((c) => c.clientId === input.clientId || c.name === input.name)) {
       throw new AccessError(409, "client_exists");
     }
@@ -257,41 +401,27 @@ export function registerAccessRoutes(app: FastifyInstance, options: Options) {
       ),
     };
   });
-  route("POST", "/tools", async ({ scope }, req, _reply, inventory) => {
+  route("POST", "/tools", async ({ scope, userId, context }, req, _reply, inventory) => {
     parse(z.object({}).strict(), req.body);
     const [profiles, catalog] = await Promise.all([store.profiles(scope), inventory()]);
-    return toolView(profiles, catalog);
+    const setup =
+      !profiles.revision && canPrepareClients(context.grants) ? await store.setup(scope, userId) : undefined;
+    return toolView(profiles, catalog, setup?.revision ? setup : undefined);
   });
   route("PUT", "/tools", async ({ scope, userId }, req, _reply, inventory) => {
     const input = parse(edit, req.body);
     const profiles = await store.profiles(scope);
     if (profiles.revision !== input.revision) throw conflict();
-    const sources = input.changes.some((item) => item.mode !== "deny") ? (await inventory()).sources : [];
-    const changed = new Set<string>();
-    const details: string[] = [];
-    for (const item of input.changes) {
-      const key = item.id + ":" + item.tool;
-      if (changed.has(key)) throw invalid();
-      changed.add(key);
-      const client = findClient(profiles, item.id);
-      const existing = client.rules.find((r) => r.tool === item.tool);
-      client.rules = client.rules.filter((r) => r.tool !== item.tool);
-      if (item.mode !== "deny") {
-        const source = sources.find((s) => s.tools.some((t) => t.available && t.name === item.tool));
-        if (!source || source.state !== "ready") throw new AccessError(403, "tool_unavailable");
-        client.rules.push({ tool: item.tool, signature: source.signature, mode: item.mode });
-      } else if (!existing) throw invalid();
-      details.push(
-        client.name + " · " + item.tool + " " + modes[existing?.mode ?? "deny"] + " → " + modes[item.mode],
-      );
-    }
-    if (!clientProfiles.safeParse(profiles.clients).success) throw new AccessError(422, "policy_limit");
-    return { revision: await store.save(scope, userId, profiles.revision, profiles.clients, details.join("\n")) };
+    const catalog = input.changes.some((item) => item.mode !== "deny") ? await inventory() : undefined;
+    const description = applyEdits(profiles, input.changes, catalog);
+    return { revision: await store.save(scope, userId, profiles.revision, profiles.clients, description) };
   });
   route("POST", "/check", async ({ scope }, req, _reply, inventory) => {
     const { id, tool } = parse(target, req.body);
     const client = findClient(await store.profiles(scope), id);
-    const source = (await inventory()).sources.find((s) => s.tools.some((t) => t.name === tool && t.available));
+    const source = (await inventory()).sources.find((s) =>
+      s.tools.some((t) => t.name === tool && t.available),
+    );
     const rule = client.rules.find((r) => r.tool === tool && r.signature === source?.signature);
     return { mode: rule?.mode ?? "deny", available: !!source };
   });
