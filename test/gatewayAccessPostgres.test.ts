@@ -1,45 +1,33 @@
 import { describe, expect, it, vi } from "vitest";
 import { GatewayAccessStore } from "../src/database/gatewayAccessStore.js";
-import { accessFixture, origin } from "./accessFixture.js";
-import { modernRequest } from "./mcpHttpFixture.js";
+import { accessFixture, accessRequests } from "./accessFixture.js";
 import { maximum } from "../src/domain/gatewayPermissions.js";
 
 const url = process.env.USER_IDENTITY_TEST_DATABASE;
 type Fixture = Awaited<ReturnType<typeof accessFixture>>;
 function requests(f: Fixture) {
-  const web = (
-    person: string,
-    method: "GET" | "POST" | "PUT" | "DELETE",
-    path: string,
-    payload?: object,
-    from = origin,
-  ) =>
-    f.app.inject({
-      method,
-      url: "/api/v1/" + path,
-      headers: { cookie: "tg_session=" + person, origin: from, "x-requested-with": "tools-gateway" },
-      ...(payload && { payload }),
-    });
-  const mcp = async (client: unknown, name?: string, q = "first", user = "one", flat = false) => {
-    const request = modernRequest(name ? "tools/call" : "tools/list", name ? { name, arguments: { q } } : {});
-    return f.app.inject({
-      method: "POST",
-      url: flat ? "/mcp?delimiter=_" : "/mcp",
-      ...request,
-      headers: {
-        ...request.headers,
-        authorization: "Bearer " + (await f.token(user, client)),
-        "x-client-id": "alpha",
-        "user-agent": "alpha",
-      },
-    });
-  };
+  const { web, mcp } = accessRequests(f);
   const register = async (clientId: string, revision: string | null = null) => {
+    if (!revision) {
+      const draft = await web("one", "PUT", "access/setup/clients", {
+        revision: null,
+        clients: [{ name: clientId, clientId }],
+      });
+      expect(draft.statusCode, draft.body).toBe(200);
+      const first = await web("one", "POST", "access/setup/activate", {
+        revision: draft.json().revision,
+        activate: true,
+        confirmBlocked: true,
+        excluded: [],
+      });
+      expect(first.statusCode, first.body).toBe(200);
+      return { id: draft.json().clients[0].id as string, revision: first.json().revision as string };
+    }
     const result = await web("one", "POST", "access/clients", {
       name: clientId,
       clientId,
       revision,
-      activate: true,
+      activate: false,
     });
     expect(result.statusCode, result.body).toBe(201);
     return result.json() as { id: string; revision: string };
@@ -61,7 +49,9 @@ describe.skipIf(!url)("Gateway management and MCP access using PostgreSQL", () =
       expect((await save("personal", { roles: "RU" })).statusCode).toBe(403);
       expect((await save("personal", { tools: "U" })).statusCode).toBe(403);
       expect((await save("member", { ...maximum.member, tools: "RU" })).statusCode).toBe(403);
-      expect((await save("personal", { clients: "R", tools: "R", servers: "R", keys: "R" })).statusCode).toBe(200);
+      expect((await save("personal", { clients: "R", tools: "R", servers: "R", keys: "R" })).statusCode).toBe(
+        200,
+      );
       expect((await save("personal", maximum.personal)).statusCode).toBe(409);
       const context = (await web("one", "GET", "access")).json();
       expect(context.grants).toEqual({ clients: "R", tools: "R", servers: "R", keys: "R" });
@@ -82,7 +72,9 @@ describe.skipIf(!url)("Gateway management and MCP access using PostgreSQL", () =
       ] as const) {
         expect((await web("one", verb, path, {})).statusCode, path).toBe(403);
       }
-      expect((await web("admin", "POST", "access/clients", {}, "https://wrong.invalid")).statusCode).toBe(403);
+      expect((await web("admin", "POST", "access/clients", {}, "https://wrong.invalid")).statusCode).toBe(
+        403,
+      );
       expect((await web("admin", "GET", "access/changes")).json()[0].description).toContain("개인 사용자");
       expect(
         (
@@ -137,7 +129,11 @@ describe.skipIf(!url)("Gateway management and MCP access using PostgreSQL", () =
       expect(check.json()).toEqual({ mode: "allow", available: true });
       expect(f.invocations).toHaveLength(2);
       const overview = (await web("one", "POST", "access/tools", {})).json();
-      expect(overview.groups.map((g: { prefix: string }) => g.prefix)).toEqual(["knowledge", "context7", "github"]);
+      expect(overview.groups.map((g: { prefix: string }) => g.prefix)).toEqual([
+        "knowledge",
+        "context7",
+        "github",
+      ]);
       expect(JSON.stringify(overview)).not.toContain("secret");
       const races = await Promise.all([
         put("one", result.json().revision, tool, "deny"),
@@ -238,7 +234,10 @@ describe.skipIf(!url)("Gateway management and MCP access using PostgreSQL", () =
     try {
       const { id, revision } = await register("alpha");
       const tool = "github.update_issue";
-      const save = await web("one", "PUT", "access/tools", { revision, changes: [{ id, tool, mode: "ask" }] });
+      const save = await web("one", "PUT", "access/tools", {
+        revision,
+        changes: [{ id, tool, mode: "ask" }],
+      });
       expect(save.statusCode).toBe(200);
       const request = await mcp("alpha", tool);
       expect(request.body).toContain("Approval required");

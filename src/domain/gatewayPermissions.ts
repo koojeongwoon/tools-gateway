@@ -7,6 +7,8 @@ export const roleNames = {
   admin: "시스템 관리자",
 } as const;
 export type Role = keyof typeof roleNames;
+export const personalRole = (system: string): Role =>
+  system === "ADMIN" ? "admin" : system === "DEVELOPER" ? "developer" : "personal";
 export const roles = Object.keys(roleNames) as Role[];
 export const verbs = { C: "생성", R: "조회", U: "수정", D: "삭제" } as const;
 export type Verb = keyof typeof verbs;
@@ -110,10 +112,17 @@ export interface GrantChange {
   tool: string;
   mode: Mode;
 }
+export interface ClientSetup {
+  revision: string;
+  clients: Client[];
+  rules: (GrantChange & { stale?: boolean })[];
+}
+export const canPrepareClients = (grants: Grants) => can(grants, "clients", "C") && can(grants, "tools", "U");
 export interface Workspace {
   revision: string | null;
   clients: Client[];
   seen: { clientId: string; lastSeen: string }[];
+  setup?: ClientSetup;
 }
 export interface ToolView {
   revision: string | null;
@@ -121,6 +130,7 @@ export interface ToolView {
   rules: (GrantChange & { stale?: boolean })[];
   groups: ToolGroup[];
   connection: "disabled" | "disconnected" | "connected";
+  setup?: ClientSetup & { catalogRevision: string };
 }
 export interface RolePolicy {
   role: Role;

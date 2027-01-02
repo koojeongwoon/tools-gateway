@@ -19,6 +19,7 @@ import { GatewayAccessStore } from "../src/database/gatewayAccessStore.js";
 import type { GatewayConfig, UpstreamConfig } from "../src/config/upstreamConfig.js";
 import type { GatewaySession, OAuthSessionStore } from "../src/auth/oauthSession.js";
 import { loadMcpOAuthConfig, McpOAuthVerifier } from "../src/auth/mcpOAuthVerifier.js";
+import { modernRequest } from "./mcpHttpFixture.js";
 import { AuditLogger } from "../src/audit/auditLogger.js";
 
 export const origin = "http://127.0.0.1:37622";
@@ -72,7 +73,8 @@ export async function accessFixture(connectionString: string, webOrigin = origin
       email: user + "@example.invalid",
       name: user === "admin" ? "관리자" : "테스트 사용자",
     });
-    const resolveSession = async (id: string) => (["one", "two", "admin"].includes(id) ? session(id) : undefined);
+    const resolveSession = async (id: string) =>
+      ["one", "two", "admin"].includes(id) ? session(id) : undefined;
     const sessions = {
       resolve: resolveSession,
       beginLogin: async () => ({ authorizationUrl: "/login" }),
@@ -152,18 +154,15 @@ export async function accessFixture(connectionString: string, webOrigin = origin
       devices: false,
       jobs: false,
     });
-    registerAccessRoutes(app, {
-      store,
-      actor,
-      inventory: new AccessInventory({
-        config,
-        registry,
-        builder,
-        custom,
-        smartDispatch: false,
-        grants: async (id) => (await apiKeys.permissions(id)) as { tools: string[] },
-      }),
+    const accessInventory = new AccessInventory({
+      config,
+      registry,
+      builder,
+      custom,
+      smartDispatch: false,
+      grants: async (id) => (await apiKeys.permissions(id)) as { tools: string[] },
     });
+    registerAccessRoutes(app, { store, actor, inventory: accessInventory });
     registerManagementRoutes(
       app,
       sessions,
@@ -208,6 +207,7 @@ export async function accessFixture(connectionString: string, webOrigin = origin
       config,
       tenant,
       builder,
+      accessInventory,
       apiKeys,
       resolveSession,
     };
@@ -215,4 +215,35 @@ export async function accessFixture(connectionString: string, webOrigin = origin
     await close();
     throw error;
   }
+}
+
+export function accessRequests(f: Awaited<ReturnType<typeof accessFixture>>) {
+  const web = (
+    person: string,
+    method: "GET" | "POST" | "PUT" | "DELETE",
+    path: string,
+    payload?: object,
+    from = origin,
+  ) =>
+    f.app.inject({
+      method,
+      url: "/api/v1/" + path,
+      headers: { cookie: "tg_session=" + person, origin: from, "x-requested-with": "tools-gateway" },
+      ...(payload && { payload }),
+    });
+  const mcp = async (client: unknown, name?: string, q = "first", user = "one", flat = false) => {
+    const request = modernRequest(name ? "tools/call" : "tools/list", name ? { name, arguments: { q } } : {});
+    return f.app.inject({
+      method: "POST",
+      url: flat ? "/mcp?delimiter=_" : "/mcp",
+      ...request,
+      headers: {
+        ...request.headers,
+        authorization: "Bearer " + (await f.token(user, client)),
+        "x-client-id": "alpha",
+        "user-agent": "alpha",
+      },
+    });
+  };
+  return { web, mcp };
 }

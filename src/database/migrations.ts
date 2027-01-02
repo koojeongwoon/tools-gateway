@@ -475,4 +475,21 @@ ALTER TABLE tool_usage_logs ADD COLUMN oauth_client_id VARCHAR(256), ALTER COLUM
 ALTER TABLE mcp_tasks ADD COLUMN oauth_client_id VARCHAR(256);
 `,
   },
+  {
+    version: 21,
+    name: "gateway_first_client_setup",
+    sql: `
+-- Drafts are private to their author, even when preparing an organization policy.
+-- The MCP request path only reads gateway_access_policies.
+CREATE TABLE gateway_client_setups (
+  tenant_id VARCHAR(100) NOT NULL, scope TEXT NOT NULL,
+  owner_id VARCHAR(64) NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  revision UUID NOT NULL,
+  document JSONB NOT NULL CHECK (octet_length(document::text) <= 1048576
+    AND jsonb_array_length(document) BETWEEN 1 AND 64),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (tenant_id, scope, owner_id)
+);
+`,
+  },
 ];
