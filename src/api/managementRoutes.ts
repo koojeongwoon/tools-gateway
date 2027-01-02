@@ -4,6 +4,8 @@ import type { ApiKeyService } from "./apiKeyService.js";
 import type { CustomUpstreamService } from "./customUpstreamService.js";
 import type { OAuthSessionStore, GatewaySession } from "../auth/oauthSession.js";
 import { CONSOLE_HTML, registerConsoleAssets } from "../ui/consoleHtml.js";
+import { consoleReturn, menuPath } from "../domain/consoleRoutes.js";
+import { menus } from "../domain/gatewayPermissions.js";
 import { registerGatewayResourceRoutes } from "./gatewayResourceRoutes.js";
 
 export function registerManagementRoutes(
@@ -16,6 +18,17 @@ export function registerManagementRoutes(
   authenticatedActor?: (request: FastifyRequest) => {userId: string},
 ): void {
   registerConsoleAssets(app);
+  // Feature-specific pages are registered with their APIs only when enabled.
+  // The same preHandler enforces R on every console path, including HEAD.
+  if (authenticatedActor) {
+    for (const menu of menus) {
+      if (["catalog", "elicitation", "tasks", "enterprise"].includes(menu)) continue;
+      app.get(menuPath(menu), async (request, reply) => {
+        authenticatedActor(request);
+        return reply.header("cache-control", "no-store").type("text/html; charset=utf-8").send(CONSOLE_HTML);
+      });
+    }
+  }
   // 메인 접속 시 비로그인 상태면 테넌트 SSO 로그인 화면으로 즉시 리다이렉트
   app.get("/", async (request, reply) => {
     const sessionId = cookieValue(request, "tg_session");
@@ -32,8 +45,10 @@ export function registerManagementRoutes(
     return reply.send(CONSOLE_HTML);
   });
 
-  app.get("/api/v1/auth/login", async (_request, reply) => {
-    const { authorizationUrl } = await sessions.beginLogin();
+  app.get("/api/v1/auth/login", async (request, reply) => {
+    const { next } = request.query as { next?: unknown };
+    const { authorizationUrl } = await sessions.beginLogin(consoleReturn(next));
+    reply.header("cache-control", "no-store");
     return reply.redirect(authorizationUrl);
   });
 
@@ -44,12 +59,12 @@ export function registerManagementRoutes(
       return reply.code(400).send({ error: "Invalid SSO callback" });
     }
     try {
-      const { sessionId, principal } = await sessions.completeLogin(query.code, query.state);
+      const { sessionId, principal, returnTo } = await sessions.completeLogin(query.code, query.state);
       await apiKeys.ensureLocalUser(principal);
       const previous = cookieValue(request, "tg_session");
       if (previous && previous !== sessionId) await sessions.revoke(previous);
       reply.header("set-cookie", sessionCookie(sessionId));
-      return reply.redirect("/");
+      return reply.redirect(consoleReturn(returnTo));
     } catch {
       request.log.warn("SSO callback failed");
       return reply.code(401).send({ error: "SSO authentication failed" });

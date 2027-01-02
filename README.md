@@ -31,12 +31,13 @@ Vault -> ESO -> Gateway environment -> upstream Authorization header
 
 ### 관리 콘솔과 도구 실행 권한
 
-SSO 로그인 후 `/`에서 **클라이언트 → MCP 서버 → 도구** 순으로 실행 권한을 관리합니다.
+SSO 로그인 후 [클라이언트](https://tools-gateway.lynply.com/clients)에서 MCP 연결 주소를 복사합니다.
+[도구 실행 권한](https://tools-gateway.lynply.com/tools)에서는 **클라이언트 → MCP 서버 → 도구** 순으로 권한을 관리합니다.
 시스템 관리자는 **메뉴별 권한**에서 역할별 생성·조회·수정·삭제를 설정합니다.
 화면에 메뉴가 표시되는 조건과 관리 API가 허용되는 조건은 같은 권한표를 사용합니다.
 
 **첫 등록 전에는 기존 권한이 유지됩니다.** 개인 또는 조직이 첫 클라이언트를 등록하는 순간 해당 범위는 명시적으로 허용한 도구만 사용할 수 있습니다.
-미등록 클라이언트와 새 도구는 차단됩니다. [등록 순서와 승인 방법, 운영 전환 안내](docs/gateway-access.md)를 참고하세요.
+미등록 클라이언트와 새 도구는 차단됩니다. [작업별 시작 위치와 403 확인 방법](docs/gateway-access.md)을 참고하세요.
 
 ### MCP 클라이언트 호환성
 

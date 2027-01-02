@@ -11,15 +11,15 @@ import { List, ListItem } from "@astryxdesign/core/List";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { PencilSquareIcon, PlusIcon, TrashIcon, ArrowRightIcon } from "@heroicons/react/24/outline";
 import { can, type Client, type Workspace } from "../domain/gatewayPermissions";
-import { Detail, Loading, PageFrame } from "./parts";
+import { Detail, Loading, McpAddress, PageFrame } from "./parts";
 import { api, useData, type PageProps } from "./api";
 
 export function Clients(props: PageProps) {
   const state = useData<Workspace>("access/clients");
-  return state.data ? <Manager {...props} data={state.data} /> : <Loading {...state} />;
+  return state.data ? <Manager {...props} data={state.data} reload={state.reload} /> : <Loading {...state} />;
 }
 const blank = { name: "", clientId: "", id: "" };
-function Manager({ data, actor, busy, dirty, go, selectClient, run }: PageProps & { data: Workspace }) {
+function Manager({ data, actor, busy, dirty, go, run, reload }: PageProps & { data: Workspace; reload(): void }) {
   const [draft, edit] = useState<Client>();
   const [deleting, remove] = useState<Client>();
   const [confirm, acknowledge] = useState(false);
@@ -49,10 +49,11 @@ function Manager({ data, actor, busy, dirty, go, selectClient, run }: PageProps 
             clientId: value.clientId.trim(),
             activate: first && confirm,
           });
-          selectClient(created.id);
+          if (can(grants, "tools")) return { menu: "tools", client: created.id };
         },
-        name + "을 등록했습니다. 허용할 도구를 선택하세요.",
-        can(grants, "tools") ? "tools" : "clients",
+        name +
+          " 등록을 완료했습니다." +
+          (can(grants, "tools", "U") ? " 허용할 도구를 선택하세요." : " 도구를 허용하려면 관리자에게 요청하세요."),
       );
     }
   }
@@ -131,6 +132,7 @@ function Manager({ data, actor, busy, dirty, go, selectClient, run }: PageProps 
       subtitle={
         scope + (first ? " · 기존 기본 권한이 적용 중입니다." : " · 등록되지 않은 클라이언트는 차단됩니다.")
       }
+      toolbar={<McpAddress />}
       action={
         canAdd && (
           <Button
@@ -147,7 +149,9 @@ function Manager({ data, actor, busy, dirty, go, selectClient, run }: PageProps 
           title="등록된 클라이언트가 없습니다."
           description={
             first
-              ? "최근 연결에서 선택하거나 발급받은 OAuth 클라이언트 ID로 등록하세요."
+              ? canAdd
+                ? "최근 연결에서 선택하거나 OAuth 클라이언트 ID로 등록하세요. 첫 등록부터 미등록 클라이언트는 차단됩니다."
+                : "첫 등록에는 클라이언트 생성 권한과 도구 실행 권한 수정 권한이 필요합니다."
               : "현재 모든 클라이언트의 도구 실행이 차단되어 있습니다."
           }
         />
@@ -172,10 +176,7 @@ function Manager({ data, actor, busy, dirty, go, selectClient, run }: PageProps 
                       label="도구 권한"
                       variant="ghost"
                       icon={<Icon icon={ArrowRightIcon} />}
-                      onClick={() => {
-                        selectClient(c.id);
-                        go("tools");
-                      }}
+                      onClick={() => go("tools", { client: c.id })}
                     />
                   )}
                   {can(grants, "clients", "U") && (
@@ -204,8 +205,13 @@ function Manager({ data, actor, busy, dirty, go, selectClient, run }: PageProps 
       </List>
       {canAdd && (
         <VStack padding={4} gap={2}>
-          <Text weight="semibold">최근 30일 동안 연결한 미등록 클라이언트</Text>
-          <Detail>검증된 OAuth 토큰에서 확인한 ID입니다. 이름을 직접 입력해 등록할 수 있습니다.</Detail>
+          <HStack gap={2} hAlign="between" vAlign="center" wrap="wrap">
+            <Text weight="semibold">최근 30일 동안 연결한 미등록 클라이언트</Text>
+            <Button size="sm" label="최근 연결 새로고침" isDisabled={busy} onClick={reload} />
+          </HStack>
+          <Detail>
+            앱에서 도구 목록을 불러온 뒤 새로고침하세요. 목록에서 등록을 누르면 OAuth 클라이언트 ID가 채워집니다.
+          </Detail>
           {!unseen.length && <Detail>확인된 연결이 없습니다.</Detail>}
           <List hasDividers>
             {unseen.map((c) => (

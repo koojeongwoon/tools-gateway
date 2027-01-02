@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { parseGatewayConfig } from "../src/config/upstreamConfig.js";
+import { menus } from "../src/domain/gatewayPermissions.js";
 import { origin } from "./accessFixture.js";
 import { consoleFixture } from "./consoleFixture.js";
 
@@ -18,13 +19,20 @@ describe.skipIf(!db)("console deep links and menu grants", () => {
         expect(home.body).toContain("/" + name + '"');
       }
       expect(home.body).not.toMatch(/<style|data-readonly|<script>/);
-      for (const path of [...paths, "/catalog?mcp=cancelled", "/tasks?mcp=failed"]) {
+      const available = menus.filter((m) => m !== "devices" && m !== "jobs").map((m) => "/" + m);
+      for (const path of [...available, "/catalog?mcp=cancelled", "/tasks?mcp=failed", "/tools?server=context7"]) {
         const page = await get(path);
         expect(page.statusCode, path).toBe(200);
         expect(page.headers["cache-control"]).toBe("no-store");
         expect(page.body).toBe(home.body);
-        expect((await f.app.inject(path)).headers.location).toBe("/api/v1/auth/login");
+        const next = path.replace(/\?mcp=.*/, "");
+        expect((await f.app.inject(path)).headers.location).toBe("/api/v1/auth/login?next=" + encodeURIComponent(next));
       }
+      for (const path of ["/devices", "/jobs"]) expect((await get(path)).statusCode).toBe(403);
+      expect((await get("/unknown-page")).statusCode).toBe(404);
+      expect((await get("/servers/unknown")).statusCode).toBe(404);
+      expect((await get("/roles", "one")).statusCode).toBe(403);
+      expect((await get("/api/v1/access/roles", "one")).json()).toEqual({ error: "menu_denied" });
       expect((await get("/enterprise", "two")).statusCode).toBe(200);
       const employee = await f.app.inject({
         method: "POST",
@@ -33,7 +41,8 @@ describe.skipIf(!db)("console deep links and menu grants", () => {
         headers: { origin, cookie: "tg_session=two", "x-requested-with": "tools-gateway" },
       });
       expect(employee.json()).toMatchObject({ view: "employee", organization: "acme", administration: false });
-      for (const path of paths.slice(0, 3)) expect((await get(path, "two")).statusCode, path).toBe(403);
+      for (const path of [...paths.slice(0, 3), "/roles", "/changes"])
+        expect((await get(path, "two")).statusCode, path).toBe(403);
     } finally {
       await f.close();
     }

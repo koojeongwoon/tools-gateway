@@ -13,7 +13,10 @@ import { sessionCookie } from "./sessionCookie.js";
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,256}$/);
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const command = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("connectMcp"), destination: z.enum(["/tasks", "/catalog", "/"]) }).strict(),
+  z.object({
+    action: z.literal("connectMcp"), destination: z.enum(["/tasks", "/catalog", "/tools", "/"]),
+    selection: z.object({ client: z.uuid().optional(), server: id.optional() }).strict().optional(),
+  }).strict(),
   z.object({ action: z.literal("disconnectMcp") }).strict(),
   z.object({ action: z.literal("servers") }).strict(),
   z.object({ action: z.literal("taskSettings") }).strict(),
@@ -107,7 +110,7 @@ export function registerCatalogRoutes(app: FastifyInstance, options: Options) {
       switch (action.action) {
         case "connectMcp":
           if (!options.delegation) throw new CatalogError(404, "unavailable");
-          return await options.delegation.begin(login, action.destination);
+          return await options.delegation.begin(login, action.destination, action.selection);
         case "disconnectMcp":
           if (!options.delegation) throw new CatalogError(404, "unavailable");
           await options.delegation.disconnect(login);

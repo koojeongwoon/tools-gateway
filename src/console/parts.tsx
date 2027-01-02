@@ -1,5 +1,5 @@
 // The header, main region and row spacing follow the Astryx table template.
-import { useEffect, type ComponentProps, type ReactNode } from "react";
+import { useEffect, useState, type ComponentProps, type ReactNode } from "react";
 import {
   Layout,
   LayoutContent,
@@ -10,6 +10,7 @@ import {
   StackItem,
 } from "@astryxdesign/core/Layout";
 import { Text, Heading } from "@astryxdesign/core/Text";
+import { TextInput } from "@astryxdesign/core/TextInput";
 import { Selector } from "@astryxdesign/core/Selector";
 import { Button } from "@astryxdesign/core/Button";
 import { Icon } from "@astryxdesign/core/Icon";
@@ -105,6 +106,37 @@ export function Detail({ children }: { children: ReactNode }) {
     <Text color="secondary" type="supporting" wordBreak="break-word">
       {children}
     </Text>
+  );
+}
+
+export function McpAddress() {
+  const address = location.origin + "/mcp";
+  const [result, set] = useState<"copied" | "failed">();
+  return (
+    <VStack gap={1}>
+      <Text weight="medium">MCP 서버 주소</Text>
+      <HStack gap={2} vAlign="center">
+        <StackItem size="fill">
+          <TextInput label="MCP 서버 주소" isLabelHidden value={address} isReadOnly width="100%" />
+        </StackItem>
+        <Button
+          label={result === "copied" ? "복사 완료" : "주소 복사"}
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(address);
+              set("copied");
+            } catch {
+              set("failed");
+            }
+          }}
+        />
+      </HStack>
+      <Detail>
+        {result === "failed"
+          ? "주소를 선택해 직접 복사하세요."
+          : "클라이언트에 이 주소를 추가하고 OAuth로 로그인하세요."}
+      </Detail>
+    </VStack>
   );
 }
 type Options = { value: string; label: string; isDisabled?: boolean }[];

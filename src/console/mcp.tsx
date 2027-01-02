@@ -57,11 +57,13 @@ export function useScans<T>(
 export function McpConnection({
   mode,
   destination,
+  selection,
   run,
   busy,
 }: Pick<PageProps, "run" | "busy"> & {
   mode: Connection;
-  destination: "/" | "/catalog" | "/tasks";
+  destination: "/tools" | "/catalog" | "/tasks";
+  selection?: { server?: string; client?: string };
 }) {
   const [disconnect, confirm] = useState(false);
   if (mode === "disabled") return null;
@@ -76,6 +78,7 @@ export function McpConnection({
             const result = await api<{ authorizationUrl: string }>("catalog", "POST", {
               action: "connectMcp",
               destination,
+              selection,
             });
             location.assign(result.authorizationUrl);
           })
