@@ -7,7 +7,7 @@ import { RequestToolRegistryBuilder, customConfig } from "../src/application/req
 import { parseGatewayConfig } from "../src/config/upstreamConfig.js";
 import { catalogServer } from "../src/domain/catalogPublication.js";
 import { executionMode, type Profile } from "../src/domain/clientPolicy.js";
-import { can, maximum, normalize, type Grants, type Role } from "../src/domain/gatewayPermissions.js";
+import { can, maximum, menus, normalize, type Grants, type Role } from "../src/domain/gatewayPermissions.js";
 import { ToolRegistry } from "../src/domain/toolRegistry.js";
 
 const origin = "https://gateway.example.invalid";
@@ -138,6 +138,36 @@ describe("management permissions", () => {
     });
   });
 
+  it("enforces the matching read grant on every console GET and HEAD, including optional device pages", async () => {
+    const app = Fastify();
+    const opts = options();
+    let grants: Grants = {};
+    registerManagementAccess(app, {
+      ...opts, devices: true, jobs: true,
+      userId: async () => "individual",
+      store: { ...opts.store, role: async (role) => ({ role, grants, revision: null }) },
+    });
+    for (const menu of menus) app.get("/" + menu, async () => "authorized");
+    try {
+      for (const menu of menus) {
+        const url = "/" + menu;
+        grants = { ...maximum.admin };
+        delete grants[menu];
+        for (const method of ["GET", "HEAD"] as const)
+          expect((await app.inject({ method, url, headers })).statusCode, url).toBe(403);
+        const browser = await app.inject({ url, headers: { ...headers, accept: "text/html" } });
+        expect(browser.statusCode).toBe(403);
+        expect(browser.body).toContain('id="gateway"');
+        expect(browser.headers["cache-control"]).toBe("no-store");
+        grants = { [menu]: "R" };
+        expect((await app.inject({ url, headers })).body, url).toBe("authorized");
+        expect((await app.inject({ method: "HEAD", url, headers })).statusCode).toBe(200);
+      }
+    } finally {
+      await app.close();
+    }
+  });
+
   it("checks each catalog action and direct page against live permissions, including HEAD and unknown actions", async () => {
     const app = Fastify();
     const opts = options();
@@ -156,6 +186,7 @@ describe("management permissions", () => {
         .statusCode;
     try {
       expect(await call("connectMcp", "/")).toBe(200);
+      expect(await call("connectMcp", "/tools")).toBe(200);
       expect(await call("taskSettings")).toBe(200);
       expect(await call("saveTasks")).toBe(403);
       expect(await call("taskControl")).toBe(403);
@@ -166,6 +197,7 @@ describe("management permissions", () => {
       expect((await app.inject({ url: "/api/v1/access/unknown", headers })).statusCode).toBe(403);
       grants = { catalog: "R", elicitation: "RU" };
       expect(await call("connectMcp", "/")).toBe(403);
+      expect(await call("connectMcp", "/tools")).toBe(403);
       expect(await call("taskSettings")).toBe(403);
       expect(await call("publish")).toBe(403);
       expect(await call("servers")).toBe(200);

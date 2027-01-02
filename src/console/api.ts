@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { AccessContext, Menu } from "../domain/gatewayPermissions";
+import { loginUrl, type ConsoleRoute, type ConsoleSelection } from "../domain/consoleRoutes";
 
 const messages: Record<string, string> = {
   access_changed: "다른 곳에서 정책을 변경했습니다. 새로고침 후 다시 검토하세요.",
@@ -54,7 +55,7 @@ export async function api<T>(path: string, method = "GET", body?: unknown, signa
     },
     ...(body !== undefined && { body: JSON.stringify(body) }),
   });
-  if (r.status === 401) window.location.replace("/api/v1/auth/login");
+  if (r.status === 401) window.location.replace(loginUrl(location.pathname + location.search));
   if (r.status === 204) return undefined as T;
   const data = await r.json();
   if (!r.ok) throw new ResponseError(r.status, data.error);
@@ -101,10 +102,9 @@ export function useData<T>(path: string, poll = false, body?: object) {
 export interface PageProps {
   actor: AccessContext;
   busy: boolean;
-  focus: string;
-  selectClient(id: string): void;
+  selection: ConsoleSelection;
   dirty(value: boolean): void;
-  go(menu: Menu, server?: string): void;
+  go(menu: Menu, selection?: ConsoleSelection): void;
   refresh(): void;
-  run(operation: () => Promise<void>, success?: string, menu?: Menu): void;
+  run(operation: () => Promise<void | ConsoleRoute>, success?: string): void;
 }

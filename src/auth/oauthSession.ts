@@ -6,6 +6,7 @@ import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
 import type { RedisClientType } from "redis";
 import { webSessionKey, webSessionKeys } from "./webSessionKeys.js";
 import { boundResponse } from "../upstream/catalogLimits.js";
+import { consoleReturn } from "../domain/consoleRoutes.js";
 
 export interface OAuthConfig {
   authServerUrl: string;
@@ -84,11 +85,15 @@ export class OAuthSessionStore {
     this.jwks = createRemoteJWKSet(new URL(config.jwksUri));
   }
 
-  async beginLogin(): Promise<{ authorizationUrl: string }> {
+  async beginLogin(destination = "/"): Promise<{ authorizationUrl: string }> {
     const state = randomBytes(32).toString("base64url");
     const verifier = randomBytes(64).toString("base64url");
     const challenge = createHash("sha256").update(verifier).digest("base64url");
-    await this.redis.set(this.loginKey(state), verifier, { EX: this.config.loginTtlSeconds });
+    const returnTo = consoleReturn(destination);
+    // Bind the return path to this one-time login. Separate tabs cannot overwrite
+    // each other's destination and the identity provider sees no console filters.
+    const pending = returnTo === "/" ? verifier : JSON.stringify({ verifier, returnTo });
+    await this.redis.set(this.loginKey(state), pending, { EX: this.config.loginTtlSeconds });
     const query = new URLSearchParams({
       response_type: "code",
       client_id: this.config.clientId,
@@ -101,9 +106,13 @@ export class OAuthSessionStore {
     return { authorizationUrl: `${this.config.authorizationEndpoint}?${query}` };
   }
 
-  async completeLogin(code: string, state: string): Promise<{ sessionId: string; principal: GatewaySession }> {
-    const verifier = await this.redis.getDel(this.loginKey(state));
-    if (!verifier) throw new Error("OAuth login state is missing or expired");
+  async completeLogin(code: string, state: string): Promise<{ sessionId: string; principal: GatewaySession; returnTo: string }> {
+    const pending = await this.redis.getDel(this.loginKey(state));
+    if (!pending) throw new Error("OAuth login state is missing or expired");
+    // Root and pre-deployment logins store the raw base64url verifier.
+    const { verifier, returnTo } = pending.startsWith("{")
+      ? JSON.parse(pending) as { verifier: string; returnTo?: unknown }
+      : { verifier: pending, returnTo: "/" };
     const tokenRequest = new URLSearchParams({
       grant_type: "authorization_code",
       code,
@@ -133,7 +142,7 @@ export class OAuthSessionStore {
     });
     await this.redis.sAdd(`tg:web:user:${tokenSet.subject}`, sessionKey);
     await this.redis.expire(`tg:web:user:${tokenSet.subject}`, this.config.sessionTtlSeconds + 60);
-    return { sessionId, principal: this.principal(tokenSet) };
+    return { sessionId, principal: this.principal(tokenSet), returnTo: consoleReturn(returnTo) };
   }
 
   async resolve(sessionId: string): Promise<GatewaySession | undefined> {

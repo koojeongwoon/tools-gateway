@@ -53,6 +53,17 @@ export function Catalog(props: PageProps) {
         />
       </PageFrame>
     );
+  const selectedServer = props.selection.server;
+  if (selectedServer && !state.data.servers.some((server) => server.id === selectedServer))
+    return (
+      <PageFrame title={labels.catalog}>
+        <EmptyState
+          title="선택한 서버를 찾을 수 없습니다."
+          description="서버가 삭제되었거나 관리 권한이 변경되었을 수 있습니다."
+          actions={<Button label="다른 서버 보기" onClick={() => props.go("catalog", {})} />}
+        />
+      </PageFrame>
+    );
   return <Publication {...props} {...state.data} />;
 }
 
@@ -64,12 +75,13 @@ function Publication({
   dirty,
   go,
   run,
+  selection: route,
 }: PageProps & { servers: Server[]; mcp: Connection }) {
   const writable = can(actor.grants, "catalog", "U");
   const small = useMediaQuery("(max-width: 34em)");
-  const [first] = useState(() => servers.find((s) => s.id === location.hash.slice(1))?.id ?? servers[0].id);
+  const [first] = useState(() => route.server ?? servers[0].id);
   const { results, put } = useScans<Inspection>(servers, "inspect", first);
-  const [id, choose] = useState(first);
+  const id = route.server ?? servers[0].id;
   const [kind, filter] = useState("all");
   const [query, search] = useState("");
   const [drafts, setDrafts] = useState(new Map<string, Set<string>>());
@@ -113,7 +125,12 @@ function Publication({
     if (!writable || !changes || !data || overLimit) return;
     run(async () => {
       const keys = selection.map((item) => item.key);
-      const saved = await api<Server>("catalog", "POST", { action: "publish", id, version: data.version, keys });
+      const saved = await api<Server>("catalog", "POST", {
+        action: "publish",
+        id,
+        version: data.version,
+        keys,
+      });
       const updated = items
         .map((item) => ({ ...item, selected: selected(item, changes) }))
         .filter((item) => item.found || item.selected);
@@ -161,8 +178,7 @@ function Publication({
                 value={id}
                 disabled={busy}
                 change={(value) => {
-                  go("catalog", value);
-                  choose(value);
+                  go("catalog", { server: value });
                   filter("all");
                   search("");
                   mark("");
@@ -186,6 +202,7 @@ function Publication({
             <McpConnection
               mode={login && mcp !== "disabled" ? "disconnected" : mcp}
               destination="/catalog"
+              selection={{ server: id }}
               busy={busy || drafts.size > 0}
               run={run}
             />
