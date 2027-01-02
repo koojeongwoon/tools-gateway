@@ -159,7 +159,7 @@ describe.skipIf(!url)("First client policy setup using PostgreSQL and signed MCP
     expect((await f.store.profiles(scope())).revision).toBeNull();
   });
 
-  it("round-trips an audit failure and publishes only once for concurrent activation", async () => {
+  it("rolls back publication when the audit write fails and permits a retry", async () => {
     const revision = await prepare();
     await f.pool.query(
       "ALTER TABLE gateway_access_changes ADD CONSTRAINT force_rollback CHECK (false) NOT VALID",
@@ -169,9 +169,45 @@ describe.skipIf(!url)("First client policy setup using PostgreSQL and signed MCP
     expect((await workspace()).setup?.revision).toBe(revision);
     expect((await mcp("alpha", issue)).body).toContain("called");
     await f.pool.query("ALTER TABLE gateway_access_changes DROP CONSTRAINT force_rollback");
-    const race = await Promise.all([activate(revision), activate(revision)]);
-    expect(race.map((r) => r.statusCode).sort()).toEqual([200, 409]);
+    expect((await activate(revision)).statusCode).toBe(200);
     expect((await f.store.profiles(scope())).clients.map((c) => c.rules.length)).toEqual([1, 1]);
+    expect(await f.store.changes(scope(), false)).toHaveLength(1);
+  });
+
+  it("rejects an overlapping discovery with 429 and only publishes the original request", async () => {
+    const revision = await prepare();
+    const permissions = f.apiKeys.permissions.bind(f.apiKeys);
+    let overlapping: Awaited<ReturnType<typeof activate>> | undefined;
+    // Start the second request while the real per-user discovery guard is held.
+    vi.spyOn(f.apiKeys, "permissions").mockImplementationOnce(async (userId) => {
+      overlapping = await activate(revision);
+      return permissions(userId);
+    });
+    const winner = await activate(revision);
+    expect(overlapping?.statusCode).toBe(429);
+    expect(overlapping?.json()).toEqual({ error: "inventory_busy" });
+    expect(winner.statusCode).toBe(200);
+    expect((await f.store.profiles(scope())).revision).toBe(winner.json().revision);
+    expect(await f.store.changes(scope(), false)).toHaveLength(1);
+  });
+
+  it("rejects a competing activation with 409 after both inventories were checked", async () => {
+    const revision = await prepare();
+    const publish = f.store.activateSetup.bind(f.store);
+    let winner: Awaited<ReturnType<typeof activate>> | undefined;
+    // Let a competing request commit in the gap between discovery and the
+    // transaction. Both requests still use the real activation transaction.
+    vi.spyOn(f.store, "activateSetup").mockImplementationOnce(async (...args) => {
+      winner = await activate(revision);
+      return publish(...args);
+    });
+    const late = await activate(revision);
+    expect(winner?.statusCode).toBe(200);
+    expect(late.statusCode).toBe(409);
+    expect(late.json()).toEqual({ error: "setup_active" });
+    const active = await f.store.profiles(scope());
+    expect(active.revision).toBe(winner?.json().revision);
+    expect(active.clients.map((c) => c.rules.length)).toEqual([1, 1]);
     expect(await f.store.changes(scope(), false)).toHaveLength(1);
   });
 
